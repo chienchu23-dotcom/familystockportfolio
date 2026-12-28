@@ -704,6 +704,76 @@
             return Object.values(bySym).sort((a,b)=>b.value-a.value).slice(0,limit)
                 .map(x=>({ ...x, percent: totalValue>0 ? x.value/totalValue*100 : 0 }));
         };
+
+        // ===== v4.1 圖表資料組裝（純函數） =====
+        const addMonthsYmd = (ymd, months) => {
+            const [y,m,d] = String(ymd).split('-').map(Number);
+            const dt = new Date(y, m-1+months, 1);
+            const lastDay = new Date(dt.getFullYear(), dt.getMonth()+1, 0).getDate();
+            dt.setDate(Math.min(d, lastDay));
+            const mm = String(dt.getMonth()+1).padStart(2,'0'), dd = String(dt.getDate()).padStart(2,'0');
+            return `${dt.getFullYear()}-${mm}-${dd}`;
+        };
+        const rangeStartYmd = (range, todayYmd) => {
+            switch(range){
+                case '1M': return addMonthsYmd(todayYmd,-1);
+                case '3M': return addMonthsYmd(todayYmd,-3);
+                case '6M': return addMonthsYmd(todayYmd,-6);
+                case '1Y': return addMonthsYmd(todayYmd,-12);
+                default: return null; // ALL
+            }
+        };
+        // 總額路徑圖資料：全家總市值（快照優先、不足用估算）＋累計淨投入（基準市值為起點）＋基準路徑
+        const buildPathChartData = ({ snapshots, trendData, flows, goalSettings, baselineRate, range, todayYmd }) => {
+            const g = { ...DEFAULT_GOAL_SETTINGS, ...(goalSettings || {}) };
+            const goalStart = g.startDate;
+            const rangeStart = rangeStartYmd(range, todayYmd);
+            const fromYmd = rangeStart && rangeStart > goalStart ? rangeStart : goalStart;
+            const snaps = [...(snapshots||[])].filter(x=>x && x.date && x.date>=fromYmd && x.date<=todayYmd)
+                .sort((a,b)=>String(a.date).localeCompare(String(b.date)));
+            const useSnapshot = snaps.length >= 2;
+            const totalPoints = useSnapshot
+                ? snaps.map(x=>({ date:x.date, value:Number(x.total)||0 }))
+                : [...(trendData||[])].filter(x=>x && x.date && x.date>=fromYmd && x.date<=todayYmd && Number(x.total)>0)
+                    .map(x=>({ date:x.date, value:Number(x.total) }));
+            const flowList = [...(flows||[])].filter(f=>f && f.date && f.date>goalStart && f.date<=todayYmd)
+                .sort((a,b)=>String(a.date).localeCompare(String(b.date)));
+            const dates = new Set([fromYmd, todayYmd]);
+            totalPoints.forEach(x=>dates.add(x.date));
+            flowList.forEach(f=>{ if(f.date>=fromYmd) dates.add(f.date); });
+            for(let k=0;k<=240;k++){
+                const d = addMonthsYmd(goalStart,k);
+                if(d>todayYmd) break;
+                if(d>=fromYmd) dates.add(d);
+            }
+            const totalByDate = {};
+            totalPoints.forEach(x=>{ totalByDate[x.date]=x.value; });
+            const rate = baselineRate===null || baselineRate===undefined ? 0 : Number(baselineRate);
+            const rows = [...dates].filter(d=>d>=fromYmd && d<=todayYmd).sort().map(date=>{
+                const netInvested = Number(g.startValue) - flowList.filter(f=>f.date<=date).reduce((sum,f)=>sum+(Number(f.amount)||0),0);
+                const baselinePath = futureValueMonthly(Number(g.startValue), Number(g.monthlyContribution), rate,
+                    Math.max(0, monthsBetween(goalStart, date)));
+                return { date, totalValue: totalByDate[date]!==undefined ? Math.round(totalByDate[date]) : null,
+                    netInvested: Math.round(netInvested), baselinePath: Math.round(baselinePath) };
+            });
+            return { rows, source: useSnapshot ? 'snapshot' : 'estimate', snapshotCount: snaps.length,
+                firstSnapshotDate: snaps.length ? snaps[0].date : null, fromYmd, goalStart };
+        };
+        // 成員占比（100% 堆疊）：rows 為 [{date, [memberId]: 金額}]
+        const buildMemberShareData = (rows, members) => (rows||[]).map(row=>{
+            const total = (members||[]).reduce((sum,m)=>sum+Math.max(0,Number(row[m.id])||0),0);
+            const out = { date: row.date };
+            (members||[]).forEach(m=>{ out[m.id] = total>0 ? Math.max(0,Number(row[m.id])||0)/total*100 : 0; });
+            return out;
+        });
+        // Y 軸範圍：含全部值並留邊距，避免 auto 截斷誇大波動
+        const chartDomain = (values) => {
+            const vals = (values||[]).filter(v=>Number.isFinite(v));
+            if(!vals.length) return [0,1];
+            const min = Math.min(...vals), max = Math.max(...vals);
+            const pad = Math.max((max-min)*0.5, Math.abs(max)*0.02, 1);
+            return [Math.max(0, Math.floor(min-pad)), Math.ceil(max+pad)];
+        };
         // __TESTABLE_END__
 
         const COLORS = ['#3B82F6', '#10B981', '#F59E0B', '#EF4444', '#8B5CF6', '#EC4899', '#6366F1'];
@@ -761,9 +831,9 @@
         };
 
         const formatAxisValue = (value) => {
-            if (value >= 1000000) return `${(value / 1000000).toFixed(1)}M`;
-            if (value >= 1000) return `${(value / 1000).toFixed(1)}K`;
-            return value;
+            const v = Number(value) || 0;
+            if (Math.abs(v) >= 10000) return `${Math.round(v/10000).toLocaleString()}萬`;
+            return v.toLocaleString();
         };
 
         const fetchWithDualProxy = async (targetUrl) => {
@@ -1199,7 +1269,8 @@
           const [activeYear, setActiveYear] = useState(currentYear);
           const [activeMonth, setActiveMonth] = useState('all');
           const [availableYears, setAvailableYears] = useState([currentYear]);
-          const [mainTimeRange, setMainTimeRange] = useState('1Y'); 
+          const [mainTimeRange, setMainTimeRange] = useState('1Y');
+          const [chartMode, setChartMode] = useState('path'); // path 總額路徑 / stack 成員堆疊 / share 成員占比
 
           const [holdingViewMode, setHoldingViewMode] = useState('summary');
           const [listFilter, setListFilter] = useState({ memberId: null, symbol: null });
@@ -1778,8 +1849,14 @@
                 case '1M': startDate.setMonth(endDate.getMonth() - 1); break;
                 case '3M': startDate.setMonth(endDate.getMonth() - 3); break;
                 case '6M': startDate.setMonth(endDate.getMonth() - 6); break;
-                case '1Y': startDate.setFullYear(year, 0, 1); break; 
-                default: startDate.setFullYear(year, 0, 1);
+                case '1Y': startDate.setFullYear(endDate.getFullYear() - 1); break;
+                case 'ALL': {
+                    const dates = allHoldings.filter(h=>!h.deletedAt && h.date).map(h=>h.date).sort();
+                    if (dates.length) { const [yy,mm,dd] = dates[0].split('-').map(Number); startDate.setFullYear(yy, mm-1, dd); }
+                    else startDate.setFullYear(endDate.getFullYear() - 1);
+                    break;
+                }
+                default: startDate.setFullYear(endDate.getFullYear() - 1);
             }
             startDate.setHours(0,0,0,0);
 
@@ -1856,6 +1933,22 @@
             }
             return data;
           }, [allHoldings, activeYear, members, mainTimeRange, historicalPrices, events]);
+
+          const pathChart = useMemo(() => buildPathChartData({
+              snapshots, trendData, flows: netInvestedInfo.flows, goalSettings: goalPath.settings,
+              baselineRate: goalPath.baselineRate, range: mainTimeRange, todayYmd: getLocalYMD()
+          }), [snapshots, trendData, netInvestedInfo, goalPath, mainTimeRange]);
+          const shareChart = useMemo(() => {
+              const todayYmd = getLocalYMD();
+              const fromYmd = rangeStartYmd(mainTimeRange, todayYmd);
+              const snaps = [...snapshots].filter(x=>x && x.date && x.byMember && (!fromYmd || x.date>=fromYmd))
+                  .sort((a,b)=>String(a.date).localeCompare(String(b.date)));
+              if (snaps.length >= 2) {
+                  return { source:'snapshot', rows: buildMemberShareData(snaps.map(x=>({ date:x.date, ...x.byMember })), members) };
+              }
+              return { source:'estimate', rows: buildMemberShareData(trendData, members) };
+          }, [snapshots, trendData, members, mainTimeRange]);
+          const pathDomain = useMemo(() => chartDomain(pathChart.rows.flatMap(r=>[r.totalValue, r.netInvested, r.baselinePath])), [pathChart]);
 
           const allocationData = useMemo(() => {
              return members.map((member, index) => {
@@ -3042,50 +3135,86 @@
                     </details>
 
                     <Card className="p-6">
-                      <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center mb-4 gap-2">
+                      <div className="flex flex-col gap-2 mb-4">
                           <h3 className="font-bold text-slate-800 flex items-center gap-2">
                               <Activity size={20} className="text-blue-500"/>
-                              資產趨勢圖 (堆疊)
-                              {isFetchingHistory && <Loader2 size={14} className="animate-spin text-slate-400 ml-1" title="正在載入歷史股價..." />}
+                              {chartMode==='path' ? '資產趨勢圖（總額路徑）' : chartMode==='stack' ? '資產趨勢圖（成員堆疊・估算）' : '資產趨勢圖（成員占比）'}
+                              {isFetchingHistory && chartMode!=='path' && <Loader2 size={14} className="animate-spin text-slate-400 ml-1" title="正在載入歷史股價..." />}
                           </h3>
-                          <div className="flex gap-1 p-1 bg-slate-100 rounded-full self-start sm:self-auto">
-                              {['1M', '3M', '6M', '1Y'].map(range => (
-                                  <button 
-                                      key={range}
-                                      onClick={() => setMainTimeRange(range)}
-                                      className={`px-3 py-1 text-xs font-bold rounded-full transition-all duration-300 ${
-                                          mainTimeRange === range 
-                                          ? 'bg-blue-500 text-white shadow-md transform scale-105' 
-                                          : 'text-slate-500 hover:text-slate-700 hover:bg-slate-200'
-                                      }`}
-                                  >
-                                      {range === '1Y' ? '1年' : range.replace('M', '月')}
-                                  </button>
-                              ))}
+                          <div className="flex flex-wrap gap-2">
+                              <div className="flex gap-1 p-1 bg-slate-100 rounded-full">
+                                  {[['path','總額路徑'],['stack','成員堆疊'],['share','成員占比']].map(([mode,label]) => (
+                                      <button key={mode} onClick={() => setChartMode(mode)}
+                                          className={`px-3 py-1.5 text-xs font-bold rounded-full transition-all ${chartMode===mode ? 'bg-blue-500 text-white shadow-md' : 'text-slate-500 hover:text-slate-700 hover:bg-slate-200'}`}>
+                                          {label}
+                                      </button>
+                                  ))}
+                              </div>
+                              <div className="flex gap-1 p-1 bg-slate-100 rounded-full">
+                                  {['1M', '3M', '6M', '1Y', 'ALL'].map(range => (
+                                      <button key={range} onClick={() => setMainTimeRange(range)}
+                                          className={`px-3 py-1.5 text-xs font-bold rounded-full transition-all ${mainTimeRange===range ? 'bg-blue-500 text-white shadow-md' : 'text-slate-500 hover:text-slate-700 hover:bg-slate-200'}`}>
+                                          {range==='ALL' ? '全部' : range==='1Y' ? '1年' : range.replace('M','月')}
+                                      </button>
+                                  ))}
+                              </div>
                           </div>
                       </div>
                       <div className="h-72 w-full text-xs">
                         <ResponsiveContainer width="100%" height="100%">
-                          <ComposedChart data={trendData} margin={{ top: 10, right: 10, left: -10, bottom: 0 }}>
-                            <defs>
-                                <linearGradient id="colorValue" x1="0" y1="0" x2="0" y2="1">
-                                    <stop offset="5%" stopColor="#3B82F6" stopOpacity={0.1}/>
-                                    <stop offset="95%" stopColor="#3B82F6" stopOpacity={0}/>
-                                </linearGradient>
-                            </defs>
-                            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#E2E8F0"/>
-                            <XAxis dataKey="date" axisLine={false} tickLine={false} tick={{fill: '#64748B', fontSize: 11}} tickFormatter={formatAxisDate} minTickGap={30} />
-                            <YAxis hide={false} axisLine={false} tickLine={false} tick={{fill: '#64748B', fontSize: 11}} tickFormatter={formatAxisValue} domain={['auto', 'auto']} width={45} />
-                            <RechartsTooltip formatter={(value, name) => [money(value), name]} labelFormatter={formatAxisDate} contentStyle={{ borderRadius: '8px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' }} />
+                          {chartMode==='path' ? (
+                          <ComposedChart data={pathChart.rows} margin={{ top: 10, right: 10, left: 0, bottom: 0 }}>
+                            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={darkMode ? '#334155' : '#E2E8F0'}/>
+                            <XAxis dataKey="date" axisLine={false} tickLine={false} tick={{fill: darkMode ? '#94a3b8' : '#64748B', fontSize: 11}} tickFormatter={formatAxisDate} minTickGap={30} />
+                            <YAxis axisLine={false} tickLine={false} tick={{fill: darkMode ? '#94a3b8' : '#64748B', fontSize: 11}} tickFormatter={(v)=>hideAmounts?'•••':formatAxisValue(v)} domain={pathDomain} width={58} />
+                            <RechartsTooltip formatter={(value, name) => [money(value), name]} labelFormatter={formatAxisDate} contentStyle={{ borderRadius: '8px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)', backgroundColor: darkMode ? '#1e293b' : '#fff', color: darkMode ? '#f1f5f9' : '#334155' }} />
                             <Legend verticalAlign="top" height={36}/>
-                            <Brush dataKey="date" height={30} stroke="#cbd5e1" tickFormatter={formatAxisDate} fill="#f8fafc" />
+                            <Line type="monotone" dataKey="totalValue" name={pathChart.source==='snapshot' ? '全家總市值（快照）' : '全家總市值（估算）'} stroke="#2563EB" strokeWidth={2.5} strokeDasharray={pathChart.source==='snapshot' ? undefined : '6 4'} dot={pathChart.rows.filter(r=>r.totalValue!==null).length<=31} connectNulls activeDot={{r: 5}} />
+                            <Line type="stepAfter" dataKey="netInvested" name="累計淨投入" stroke="#F59E0B" strokeWidth={2} dot={false} activeDot={{r: 5}} />
+                            <Line type="monotone" dataKey="baselinePath" name="基準路徑" stroke="#10B981" strokeWidth={2} strokeDasharray="4 4" dot={false} activeDot={{r: 5}} />
+                          </ComposedChart>
+                          ) : chartMode==='share' ? (
+                          <ComposedChart data={shareChart.rows} margin={{ top: 10, right: 10, left: 0, bottom: 0 }} stackOffset="expand">
+                            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={darkMode ? '#334155' : '#E2E8F0'}/>
+                            <XAxis dataKey="date" axisLine={false} tickLine={false} tick={{fill: darkMode ? '#94a3b8' : '#64748B', fontSize: 11}} tickFormatter={formatAxisDate} minTickGap={30} />
+                            <YAxis axisLine={false} tickLine={false} tick={{fill: darkMode ? '#94a3b8' : '#64748B', fontSize: 11}} tickFormatter={(v)=>`${Math.round(v)}%`} domain={[0,100]} width={42} />
+                            <RechartsTooltip formatter={(value, name) => [`${Number(value).toFixed(1)}%`, name]} labelFormatter={formatAxisDate} contentStyle={{ borderRadius: '8px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)', backgroundColor: darkMode ? '#1e293b' : '#fff', color: darkMode ? '#f1f5f9' : '#334155' }} />
+                            <Legend verticalAlign="top" height={36}/>
+                            <Brush dataKey="date" height={30} stroke="#cbd5e1" tickFormatter={formatAxisDate} fill={darkMode ? '#1e293b' : '#f8fafc'} />
                             {members.map((member, index) => (
                                 <Area key={member.id} type="monotone" dataKey={member.id} name={member.name} stackId="1" stroke={COLORS[index % COLORS.length]} fill={COLORS[index % COLORS.length]} fillOpacity={0.6} />
                             ))}
-                            <Line type="monotone" dataKey="total" name="總和資產" stroke="#334155" strokeWidth={2} dot={false} activeDot={{r: 6, fill: '#334155', stroke: '#fff', strokeWidth: 2}} />
                           </ComposedChart>
+                          ) : (
+                          <ComposedChart data={trendData} margin={{ top: 10, right: 10, left: 0, bottom: 0 }}>
+                            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={darkMode ? '#334155' : '#E2E8F0'}/>
+                            <XAxis dataKey="date" axisLine={false} tickLine={false} tick={{fill: darkMode ? '#94a3b8' : '#64748B', fontSize: 11}} tickFormatter={formatAxisDate} minTickGap={30} />
+                            <YAxis axisLine={false} tickLine={false} tick={{fill: darkMode ? '#94a3b8' : '#64748B', fontSize: 11}} tickFormatter={(v)=>hideAmounts?'•••':formatAxisValue(v)} domain={[0, 'auto']} width={58} />
+                            <RechartsTooltip formatter={(value, name) => [money(value), name]} labelFormatter={formatAxisDate} contentStyle={{ borderRadius: '8px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)', backgroundColor: darkMode ? '#1e293b' : '#fff', color: darkMode ? '#f1f5f9' : '#334155' }} />
+                            <Legend verticalAlign="top" height={36}/>
+                            <Brush dataKey="date" height={30} stroke="#cbd5e1" tickFormatter={formatAxisDate} fill={darkMode ? '#1e293b' : '#f8fafc'} />
+                            {members.map((member, index) => (
+                                <Area key={member.id} type="monotone" dataKey={member.id} name={member.name} stackId="1" stroke={COLORS[index % COLORS.length]} fill={COLORS[index % COLORS.length]} fillOpacity={0.6} />
+                            ))}
+                            <Line type="monotone" dataKey="total" name="總和資產" stroke={darkMode ? '#e2e8f0' : '#334155'} strokeWidth={2} dot={false} activeDot={{r: 6}} />
+                          </ComposedChart>
+                          )}
                         </ResponsiveContainer>
                       </div>
+                      {chartMode==='path' && (
+                        <p className="text-xs text-slate-400 mt-2">
+                          {pathChart.source==='snapshot'
+                            ? `全家總市值取自每日快照（自 ${pathChart.firstSnapshotDate} 起共 ${pathChart.snapshotCount} 筆）。`
+                            : `快照累積中（目前 ${pathChart.snapshotCount} 筆），全家總市值暫以歷史股價估算（虛線），自 ${pathChart.goalStart} 基準日起畫，累積 2 筆快照後改用快照。`}
+                          累計淨投入以 {pathChart.goalStart} 基準市值為起點，之後買進增加、賣出與股利減少。基準路徑為每月投入 {money(goalPath.settings.monthlyContribution)} 的情境試算，非報酬保證。Y 軸單位：萬元。
+                        </p>
+                      )}
+                      {chartMode==='stack' && (
+                        <p className="text-xs text-slate-400 mt-2">成員堆疊以歷史股價事後重算（估算），{goalPath.settings.startDate} 基準日之前僅供參考；分割、股利與查不到的價格會讓過去失真。</p>
+                      )}
+                      {chartMode==='share' && (
+                        <p className="text-xs text-slate-400 mt-2">{shareChart.source==='snapshot' ? '成員占比取自每日快照的成員分項。' : '快照不足，成員占比以歷史股價估算，累積 2 筆快照後改用快照。'}</p>
+                      )}
                     </Card>
 
                     <Card className="overflow-hidden bg-white">
