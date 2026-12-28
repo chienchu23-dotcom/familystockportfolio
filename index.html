@@ -4,10 +4,16 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>家庭資產管家</title>
+    <meta name="theme-color" content="#2563eb">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-title" content="家庭資產管家">
+    <link rel="manifest" href='data:application/manifest+json,{"name":"家庭資產管家","short_name":"資產管家","display":"standalone","start_url":".","background_color":"#f1f5f9","theme_color":"#2563eb","icons":[]}'>
 
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
       tailwind.config = {
+        darkMode: 'class',
         theme: {
           extend: {
             colors: {
@@ -53,6 +59,15 @@
         text-align: center;
         pointer-events: none;
       }
+      .dark body, body.dark { background-color:#0f172a; }
+      .dark .bg-white { background-color:#1e293b !important; }
+      .dark .bg-slate-50, .dark .bg-slate-100 { background-color:#334155 !important; }
+      .dark .text-slate-800, .dark .text-slate-700 { color:#f1f5f9 !important; }
+      .dark .text-slate-600, .dark .text-slate-500 { color:#cbd5e1 !important; }
+      .dark .text-slate-400 { color:#94a3b8 !important; }
+      .dark .border-slate-100, .dark .border-slate-200 { border-color:#334155 !important; }
+      .dark input, .dark select, .dark textarea { background-color:#0f172a !important; color:#f1f5f9 !important; border-color:#475569 !important; }
+      .dark header { background-color:#1e293b !important; }
       .keypad-btn:active {
         transform: scale(0.95);
         background-color: #e2e8f0;
@@ -206,6 +221,7 @@
         const formatNumber = (value) => new Intl.NumberFormat('zh-TW').format(Number.isFinite(Number(value)) ? Number(value) : 0);
 
         // __TESTABLE_START__
+        const EVENT_TYPES = ['dividend', 'corporate', 'lending'];
         const ASSET_CATEGORIES = ['正二', '指數ETF', '高股息ETF', '債券ETF', '其他ETF', '個股', '現金', '其他'];
         const LEVERAGED_2X_SYMBOLS = new Set(['00631L','00685L','00675L','00663L','00680L','00690L']);
         const INDEX_ETF_SYMBOLS = new Set(['0050','006208','00692','00850','009816','0051','0052','0053','006203','006204']);
@@ -233,7 +249,7 @@
         };
         // 以全部交易（不受年份/月份畫面篩選影響）彙整目前持股。
         // 成本未知股數只計市值、不計成本與未實現損益；超賣部分不產生假損益。
-        const aggregateHoldingsData = (transactions, members, selectedYear, todayYmd) => {
+        const aggregateHoldingsData = (transactions, members, selectedYear, todayYmd, events) => {
             const groups = {};
             const priceBySymbol = {};
             (transactions || []).forEach(tx => {
@@ -246,9 +262,46 @@
                 }
             });
             const sorted = [...(transactions || [])]
-                .filter(tx => tx && tx.symbol && tx.memberId && isValidYmd(tx.date) && Number.isFinite(Number(tx.shares)) && Number(tx.shares) !== 0)
+                .filter(tx => tx && !tx.deletedAt && tx.symbol && tx.memberId && isValidYmd(tx.date) && Number.isFinite(Number(tx.shares)) && Number(tx.shares) !== 0)
                 .sort((a,b) => String(a.date).localeCompare(String(b.date)));
-            sorted.forEach(tx => {
+            const timeline = [
+                ...sorted.map(tx => ({ kind: 'tx', date: tx.date, tx })),
+                ...((events || []).filter(e => e && !e.deletedAt && (e.type === 'corporate' || e.type === 'lending') && isValidYmd(e.date))
+                    .map(e => ({ kind: 'event', date: e.date, event: e })))
+            ].sort((a,b) => String(a.date).localeCompare(String(b.date)) || (a.kind === 'event' ? -1 : 1));
+            timeline.forEach(item => {
+                if (item.kind === 'event') {
+                    const e = item.event;
+                    const matching = Object.values(groups).filter(g => g.memberId === e.memberId && g.symbol === e.symbol && g.shares > 0 && (!e.account || !String(e.account).trim() || g.account === String(e.account).trim()));
+                    matching.forEach(g => {
+                        if (g.memberId !== e.memberId || g.symbol !== e.symbol) return;
+                        if (e.account && String(e.account).trim() && g.account !== String(e.account).trim()) return;
+                        if (g.shares <= 0) return;
+                        if (e.type === 'corporate') {
+                            const ratio = Number(e.ratio);
+                            if (Number.isFinite(ratio) && ratio > 0 && ratio !== 1) {
+                                g.shares *= ratio; g.knownShares *= ratio; g.unknownShares *= ratio; g.lentShares *= ratio;
+                            }
+                            const cash = (Number(e.cashReturned) || 0) / Math.max(1, matching.length);
+                            if (cash > 0) {
+                                // 減資退現金先沖成本，超過成本部分計已實現
+                                const shareFrac = 1; // 事件以該部位整體金額記錄
+                                const applied = Math.min(g.totalCost, cash * shareFrac);
+                                g.totalCost -= applied;
+                                if (cash > applied) {
+                                    g.realizedProfit += cash - applied;
+                                    if (String(e.date).slice(0,4) === String(selectedYear)) g.realizedProfitSelectedYear += cash - applied;
+                                }
+                            }
+                        } else if (e.type === 'lending') {
+                            const qty = Math.abs(Number(e.shares) || 0);
+                            if (e.action === 'lend') g.lentShares = Math.min(g.shares, g.lentShares + qty);
+                            else if (e.action === 'return') g.lentShares = Math.max(0, g.lentShares - qty);
+                        }
+                    });
+                    return;
+                }
+                const tx = item.tx;
                 const account = String(tx.account || '未指定帳戶').trim() || '未指定帳戶';
                 const category = ASSET_CATEGORIES.includes(tx.category) ? tx.category : inferAssetCategory(tx.symbol, tx.name);
                 const key = `${tx.memberId}|${account}|${tx.symbol}`;
@@ -369,7 +422,287 @@
                 if (h.lentShares !== undefined && (!Number.isFinite(Number(h.lentShares)) || Number(h.lentShares) < 0 || Number(h.lentShares) > Math.max(0, shares))) errors.push(`${label}出借股數不合法`);
                 if (h.note !== undefined && (typeof h.note !== 'string' || h.note.length > 500)) errors.push(`${label}備註不合法`);
             });
+            ['events','snapshots','auditLogs'].forEach(name => {
+                if (data[name] !== undefined && !Array.isArray(data[name])) errors.push(name + ' 格式錯誤');
+                if (Array.isArray(data[name]) && data[name].length > 10000) errors.push(name + ' 筆數過多');
+            });
+            (Array.isArray(data.events) ? data.events : []).forEach((e,i) => {
+                const label = `第 ${i+1} 筆事件`;
+                if (!e || typeof e !== 'object') { errors.push(label+'格式錯誤'); return; }
+                if (!safeId.test(String(e.id || ''))) errors.push(label+' id 不合法');
+                if (!EVENT_TYPES.includes(e.type)) errors.push(label+'類型不合法');
+                if (!isValidYmd(e.date)) errors.push(label+'日期不合法');
+                if (e.memberId && !memberIds.has(e.memberId)) errors.push(label+'的成員不存在');
+                if (e.type === 'corporate' && e.ratio !== undefined && e.ratio !== null && (!Number.isFinite(Number(e.ratio)) || Number(e.ratio) <= 0)) errors.push(label+'比例不合法');
+                ['amount','tax','fee','cashReturned','shares'].forEach(f => {
+                    if (e[f] !== undefined && e[f] !== null && !Number.isFinite(Number(e[f]))) errors.push(label+'金額不合法');
+                });
+            });
+            (Array.isArray(data.snapshots) ? data.snapshots : []).forEach((sn,i) => {
+                if (!sn || !safeId.test(String(sn.id || '')) || !isValidYmd(sn.date)) errors.push(`第 ${i+1} 筆快照不合法`);
+            });
+            if (data.settings !== undefined && (typeof data.settings !== 'object' || Array.isArray(data.settings))) errors.push('settings 格式錯誤');
+            if (data.settings && (data.settings.security || data.settings.pinHash || data.settings.pin)) errors.push('備份不應包含 PIN 資料');
             return errors.slice(0, 20);
+        };
+
+        const TARGET_CATEGORIES = ['正二', '指數ETF', '高股息ETF', '個股'];
+        const DEFAULT_ALLOCATION_TARGETS = {
+            '我': { '正二': 60, '指數ETF': 20, '高股息ETF': 10, '個股': 10 },
+            '妞妞': { '正二': 80, '指數ETF': 15, '高股息ETF': 5 },
+            '龍二': { '正二': 80, '指數ETF': 15, '高股息ETF': 5 }
+        };
+        const getDefaultAllocationTarget = (memberName) => {
+            const t = DEFAULT_ALLOCATION_TARGETS[memberName];
+            return t ? { ...t } : null;
+        };
+        const allocationCategoryLabel = (category, memberName) => {
+            if (category === '個股' && memberName === '我') return '大型權值＋金融（個股）';
+            return category;
+        };
+        const validateAllocationTarget = (target) => {
+            const errors = [];
+            if (!target || typeof target !== 'object') return ['目標格式不合法'];
+            let sum = 0;
+            Object.entries(target).forEach(([cat, val]) => {
+                if (!TARGET_CATEGORIES.includes(cat)) errors.push(`類別「${cat}」不能設定目標`);
+                const n = Number(val);
+                if (!Number.isFinite(n) || n < 0 || n > 100) errors.push(`「${cat}」目標需為 0–100 的數字`);
+                else sum += n;
+            });
+            if (sum > 100) errors.push(`目標合計 ${sum.toFixed(1)}% 超過 100%`);
+            return errors;
+        };
+        // holdings: 該成員彙整部位 [{category, marketValue, shares, hasPrice}]
+        // target: {類別: 目標%} 或 null（未設定目標）
+        const computeMemberAllocationGap = (holdings, target, memberName) => {
+            const list = Array.isArray(holdings) ? holdings : [];
+            const total = list.reduce((sum, h) => sum + (h.marketValue > 0 ? h.marketValue : 0), 0);
+            const hasUnknownPrice = list.some(h => h.shares > 0 && !h.hasPrice);
+            const byCategory = {};
+            list.forEach(h => {
+                if (h.marketValue > 0) byCategory[h.category || '其他'] = (byCategory[h.category || '其他'] || 0) + h.marketValue;
+            });
+            const pct = (v) => total > 0 ? (v / total) * 100 : 0;
+            const rows = [];
+            if (target && Object.keys(target).length > 0) {
+                TARGET_CATEGORIES.filter(cat => target[cat] !== undefined).forEach(cat => {
+                    const value = byCategory[cat] || 0;
+                    const percent = pct(value);
+                    const targetPercent = Number(target[cat]) || 0;
+                    const gapAmount = (targetPercent / 100) * total - value;
+                    rows.push({
+                        category: cat,
+                        label: allocationCategoryLabel(cat, memberName),
+                        value, percent, targetPercent,
+                        gapPoints: targetPercent - percent,
+                        gapAmount,
+                        status: Math.abs(gapAmount) < 0.5 ? '已達標' : (gapAmount > 0 ? '還差' : '超出')
+                    });
+                });
+                const otherValue = Object.entries(byCategory)
+                    .filter(([cat]) => target[cat] === undefined)
+                    .reduce((sum, [, v]) => sum + v, 0);
+                if (otherValue > 0) {
+                    rows.push({ category: '其他', label: '其他（未設目標）', value: otherValue, percent: pct(otherValue), targetPercent: null, gapPoints: null, gapAmount: null, status: null });
+                }
+            } else {
+                Object.entries(byCategory).sort((a, b) => b[1] - a[1]).forEach(([cat, value]) => {
+                    rows.push({ category: cat, label: allocationCategoryLabel(cat, memberName), value, percent: pct(value), targetPercent: null, gapPoints: null, gapAmount: null, status: null });
+                });
+            }
+            return { total, rows, hasUnknownPrice, hasTarget: !!(target && Object.keys(target).length > 0) };
+        };
+
+        // ===== v4 純計算函數 =====
+        const DEFAULT_GOAL_SETTINGS = { startDate: '2026-12-16', startValue: 18127546, monthlyContribution: 80000, targetValue: 60000000, years: 10 };
+        const monthsBetween = (fromYmd, toYmd) => {
+            const [y1,m1,d1] = String(fromYmd).split('-').map(Number);
+            const [y2,m2,d2] = String(toYmd).split('-').map(Number);
+            return (y2-y1)*12 + (m2-m1) + (d2-d1)/30.44;
+        };
+        const futureValueMonthly = (principal, monthly, annualRate, months) => {
+            const r = Math.pow(1 + annualRate, 1/12) - 1;
+            if (Math.abs(r) < 1e-12) return principal + monthly * months;
+            return principal * Math.pow(1+r, months) + monthly * ((Math.pow(1+r, months) - 1) / r);
+        };
+        const solveAnnualRate = (principal, monthly, target, months) => {
+            if (months <= 0) return null;
+            if (futureValueMonthly(principal, monthly, 0, months) >= target) {
+                // 可能為負報酬即可達標，往下找
+                let lo = -0.9, hi = 0;
+                if (futureValueMonthly(principal, monthly, lo, months) >= target) return lo;
+                for (let i=0;i<80;i++){ const mid=(lo+hi)/2; if (futureValueMonthly(principal,monthly,mid,months) < target) lo=mid; else hi=mid; }
+                return (lo+hi)/2;
+            }
+            let lo = 0, hi = 1;
+            while (futureValueMonthly(principal, monthly, hi, months) < target && hi < 16) hi *= 2;
+            for (let i=0;i<80;i++){ const mid=(lo+hi)/2; if (futureValueMonthly(principal,monthly,mid,months) < target) lo=mid; else hi=mid; }
+            return (lo+hi)/2;
+        };
+        const monthsToTarget = (principal, monthly, annualRate, target) => {
+            if (principal >= target) return 0;
+            if (monthly <= 0 && annualRate <= 0) return null;
+            let lo = 0, hi = 1200;
+            if (futureValueMonthly(principal, monthly, annualRate, hi) < target) return null;
+            for (let i=0;i<70;i++){ const mid=(lo+hi)/2; if (futureValueMonthly(principal,monthly,annualRate,mid) < target) lo=mid; else hi=mid; }
+            return (lo+hi)/2;
+        };
+        const computeGoalPath = (settings, currentValue, todayYmd) => {
+            const s = { ...DEFAULT_GOAL_SETTINGS, ...(settings || {}) };
+            const totalMonths = Math.max(1, Math.round(Number(s.years) * 12));
+            const elapsed = Math.max(0, monthsBetween(s.startDate, todayYmd));
+            const remaining = Math.max(0, totalMonths - elapsed);
+            const baselineRate = solveAnnualRate(Number(s.startValue), Number(s.monthlyContribution), Number(s.targetValue), totalMonths);
+            const baselineToday = baselineRate === null ? Number(s.startValue) : futureValueMonthly(Number(s.startValue), Number(s.monthlyContribution), baselineRate, Math.min(elapsed, totalMonths));
+            const requiredRate = remaining > 0 ? solveAnnualRate(currentValue, Number(s.monthlyContribution), Number(s.targetValue), remaining) : null;
+            const scenarios = [0.05, 0.08, 0.10].map(rate => {
+                const m = monthsToTarget(currentValue, Number(s.monthlyContribution), rate, Number(s.targetValue));
+                let arrivalYear = null;
+                if (m !== null) {
+                    const d = new Date(todayYmd + 'T00:00:00');
+                    d.setMonth(d.getMonth() + Math.ceil(m));
+                    arrivalYear = d.getFullYear() + (d.getMonth()+1)/100;
+                }
+                return { rate, months: m, arrivalYear };
+            });
+            return { settings: s, elapsedMonths: elapsed, remainingMonths: remaining, baselineRate, baselineToday,
+                gap: currentValue - baselineToday, requiredRate, scenarios,
+                progress: Number(s.targetValue) > 0 ? currentValue / Number(s.targetValue) * 100 : 0 };
+        };
+        const computeMilestones = (aggregated, members) => {
+            const me = (members || []).find(m => m.name === '我') || (members || [])[0];
+            const sharesOf = (sym) => (aggregated || []).filter(h => (!me || h.memberId === me.id) && h.symbol === sym)
+                .reduce((sum,h) => sum + Math.max(0, Number(h.shares)||0), 0);
+            return [
+                { symbol: '00631L', lots: sharesOf('00631L')/1000, targetLots: 200 },
+                { symbol: '00685L', lots: sharesOf('00685L')/1000, targetLots: 500 }
+            ].map(x => ({ ...x, percent: Math.min(100, x.lots / x.targetLots * 100), remainingLots: Math.max(0, x.targetLots - x.lots) }));
+        };
+        const computeStressTest = (aggregated, members) => {
+            const exposureOf = (list) => list.reduce((sum,h) => sum + (h.marketValue||0) * (h.category === '正二' ? 2 : 1), 0);
+            const valueOf = (list) => list.reduce((sum,h) => sum + (h.marketValue||0), 0);
+            const make = (list) => {
+                const value = valueOf(list), exposure = exposureOf(list);
+                return { value, exposure, leverage: value > 0 ? exposure/value : 0,
+                    scenarios: [0.10,0.20,0.30].map(drop => ({ drop, loss: exposure*drop, remaining: value-exposure*drop })) };
+            };
+            return { family: make(aggregated || []),
+                members: (members || []).map(m => ({ member: m, ...make((aggregated||[]).filter(h=>h.memberId===m.id)) })) };
+        };
+        const computeRebalance = (holdings, target, amount, mode) => {
+            const total = (holdings||[]).reduce((s,h)=>s+(h.marketValue>0?h.marketValue:0),0);
+            const amt = Math.max(0, Number(amount)||0);
+            if (!target || amt <= 0) return { total, rows: [] };
+            const byCat = {};
+            (holdings||[]).forEach(h=>{ if(h.marketValue>0) byCat[h.category]=(byCat[h.category]||0)+h.marketValue; });
+            const cats = TARGET_CATEGORIES.filter(c=>target[c]!==undefined);
+            const weights = {};
+            if (mode === 'target') {
+                const sumT = cats.reduce((s,c)=>s+Number(target[c]||0),0) || 1;
+                cats.forEach(c=>weights[c]=Number(target[c]||0)/sumT);
+            } else {
+                const futureTotal = total + amt;
+                const gaps = {};
+                cats.forEach(c=>{ gaps[c]=Math.max(0, Number(target[c]||0)/100*futureTotal-(byCat[c]||0)); });
+                const sumG = Object.values(gaps).reduce((s,v)=>s+v,0);
+                if (sumG <= 0) { const sumT=cats.reduce((s,c)=>s+Number(target[c]||0),0)||1; cats.forEach(c=>weights[c]=Number(target[c]||0)/sumT); }
+                else cats.forEach(c=>weights[c]=gaps[c]/sumG);
+            }
+            const rows = cats.map(c=>{
+                const buy = amt * (weights[c]||0);
+                const after = (byCat[c]||0) + buy;
+                return { category:c, current: byCat[c]||0, buy, afterPercent: (total+amt)>0 ? after/(total+amt)*100 : 0, targetPercent:Number(target[c]||0) };
+            });
+            const otherValue = Object.entries(byCat).filter(([c])=>target[c]===undefined).reduce((s,[,v])=>s+v,0);
+            if (otherValue>0) rows.push({ category:'其他（未設目標）', current:otherValue, buy:0, afterPercent:(total+amt)>0?otherValue/(total+amt)*100:0, targetPercent:null });
+            return { total, rows };
+        };
+        const computeCashflows = (transactions, events) => {
+            const flows = [];
+            let incomplete = false;
+            (transactions||[]).filter(tx=>!tx.deletedAt).forEach(tx=>{
+                const qty = Number(tx.shares)||0;
+                if (tx.costUnknown) { incomplete = true; return; }
+                const fee = Number(tx.fee)||0, tax = Number(tx.tax)||0, price = Number(tx.price)||0;
+                if (qty > 0) flows.push({ date: tx.date, amount: -(price*qty+fee), kind:'buy', memberId: tx.memberId });
+                else if (qty < 0) flows.push({ date: tx.date, amount: price*Math.abs(qty)-fee-tax, kind:'sell', memberId: tx.memberId });
+            });
+            (events||[]).filter(e=>!e.deletedAt).forEach(e=>{
+                if (e.type==='dividend') flows.push({ date:e.date, amount:(Number(e.amount)||0)-(Number(e.tax)||0)-(Number(e.fee)||0), kind:'dividend', memberId:e.memberId });
+                if (e.type==='lending' && e.action==='income') flows.push({ date:e.date, amount:Number(e.amount)||0, kind:'lendingIncome', memberId:e.memberId });
+                if (e.type==='corporate' && Number(e.cashReturned)>0) flows.push({ date:e.date, amount:Number(e.cashReturned), kind:'capitalReturn', memberId:e.memberId });
+            });
+            return { flows: flows.sort((a,b)=>String(a.date).localeCompare(String(b.date))), incomplete };
+        };
+        const computeNetInvested = (transactions, events, memberId) => {
+            const { flows, incomplete } = computeCashflows(
+                memberId ? (transactions||[]).filter(t=>t.memberId===memberId) : transactions,
+                memberId ? (events||[]).filter(e=>e.memberId===memberId) : events);
+            const netInvested = -flows.reduce((s,f)=>s+f.amount,0);
+            const byKind = {};
+            flows.forEach(f=>{ byKind[f.kind]=(byKind[f.kind]||0)+f.amount; });
+            return { netInvested, byKind, incomplete, flows };
+        };
+        const computeXirr = (flows, terminalValue, todayYmd) => {
+            const list = [...(flows||[])];
+            if (terminalValue > 0) list.push({ date: todayYmd, amount: terminalValue });
+            if (list.length < 2 || !list.some(f=>f.amount<0) || !list.some(f=>f.amount>0)) return null;
+            const t0 = new Date(list[0].date + 'T00:00:00').getTime();
+            const years = list.map(f => (new Date(f.date+'T00:00:00').getTime()-t0)/(365.25*86400000));
+            if (Math.max(...years) < 1/365) return null;
+            const npv = (r) => list.reduce((s,f,i)=>s+f.amount/Math.pow(1+r, years[i]),0);
+            let lo=-0.9999, hi=10;
+            if (npv(lo)*npv(hi) > 0) return null;
+            for(let i=0;i<100;i++){ const mid=(lo+hi)/2; if (npv(lo)*npv(mid)<=0) hi=mid; else lo=mid; }
+            return (lo+hi)/2;
+        };
+        const computeFeeStats = (transactions, events, year) => {
+            let fee=0, tax=0, traded=0;
+            (transactions||[]).filter(tx=>!tx.deletedAt && (!year || String(tx.date).slice(0,4)===String(year))).forEach(tx=>{
+                fee += Number(tx.fee)||0; tax += Number(tx.tax)||0;
+                if (!tx.costUnknown) traded += Math.abs((Number(tx.shares)||0)*(Number(tx.price)||0));
+            });
+            (events||[]).filter(e=>!e.deletedAt && e.type==='dividend' && (!year || String(e.date).slice(0,4)===String(year)))
+                .forEach(e=>{ fee += Number(e.fee)||0; tax += Number(e.tax)||0; });
+            return { fee, tax, total: fee+tax, traded, ratio: traded>0 ? (fee+tax)/traded*100 : 0 };
+        };
+        const estimateFee = (amount, discountPercent) => {
+            const d = Number(discountPercent);
+            const rate = 0.001425 * (Number.isFinite(d) && d>0 ? d/100 : 1);
+            return Math.max(1, Math.round(Math.abs(Number(amount)||0) * rate));
+        };
+        const diffImportPreview = (data, current) => {
+            const sections = ['members','holdings','priceHistory','events','snapshots','auditLogs'];
+            const result = {};
+            sections.forEach(name=>{
+                const incoming = Array.isArray(data?.[name]) ? data[name] : [];
+                const existing = new Map((current?.[name]||[]).map(x=>[x.id, x]));
+                let added=0, overwritten=0, same=0;
+                const overwrittenLabels=[];
+                incoming.forEach(item=>{
+                    const old = existing.get(item.id);
+                    if (!old) added++;
+                    else if (JSON.stringify(old)===JSON.stringify(item)) same++;
+                    else { overwritten++; if (overwrittenLabels.length<10) overwrittenLabels.push(item.symbol ? `${item.symbol} ${item.date||''}`.trim() : (item.name || item.id)); }
+                });
+                const incomingIds = new Set(incoming.map(x=>x.id));
+                const missing = [...existing.keys()].filter(id=>!incomingIds.has(id)).length;
+                result[name] = { added, overwritten, same, missing, overwrittenLabels, total: incoming.length };
+            });
+            result.hasSettings = !!(data?.settings && (data.settings.allocationTargets || data.settings.appSettings));
+            return result;
+        };
+        const summarizeSnapshots = (snapshots) => {
+            const list=[...(snapshots||[])].filter(s=>s && s.date).sort((a,b)=>String(a.date).localeCompare(String(b.date)));
+            return list.map((s,i)=>({ ...s, change: i>0 ? (Number(s.total)||0)-(Number(list[i-1].total)||0) : null,
+                gapDays: i>0 ? Math.round((new Date(s.date)-new Date(list[i-1].date))/86400000) : 0 }));
+        };
+        const topHoldingsBySymbol = (aggregated, totalValue, limit=5) => {
+            const bySym={};
+            (aggregated||[]).forEach(h=>{ if(h.marketValue>0){ if(!bySym[h.symbol]) bySym[h.symbol]={symbol:h.symbol,name:h.name,value:0}; bySym[h.symbol].value+=h.marketValue; }});
+            return Object.values(bySym).sort((a,b)=>b.value-a.value).slice(0,limit)
+                .map(x=>({ ...x, percent: totalValue>0 ? x.value/totalValue*100 : 0 }));
         };
         // __TESTABLE_END__
 
@@ -827,6 +1160,30 @@
           const [dataError, setDataError] = useState("");
           const [isSettingsOpen, setIsSettingsOpen] = useState(false);
           const [newPin, setNewPin] = useState("");
+          const [allocationTargets, setAllocationTargets] = useState({});
+          const [targetDrafts, setTargetDrafts] = useState({});
+          const [events, setEvents] = useState([]);
+          const [snapshots, setSnapshots] = useState([]);
+          const [auditLogs, setAuditLogs] = useState([]);
+          const [appSettings, setAppSettings] = useState({});
+          const [hideAmounts, setHideAmounts] = useState(false);
+          const [darkMode, setDarkMode] = useState(false);
+          const [fontScale, setFontScale] = useState(100);
+          const [failedSymbols, setFailedSymbols] = useState([]);
+          const [detailFilters, setDetailFilters] = useState({ account: '', category: '', lentOnly: false, unknownOnly: false });
+          const [isEventOpen, setIsEventOpen] = useState(false);
+          const [editingEvent, setEditingEvent] = useState(null);
+          const [eventForm, setEventForm] = useState({ type:'dividend', action:'split', memberId:'', account:'', symbol:'', name:'', date:getLocalYMD(), amount:'', tax:'', fee:'', ratio:'', cashReturned:'', shares:'', note:'' });
+          const [isBatchOpen, setIsBatchOpen] = useState(false);
+          const [batchRows, setBatchRows] = useState([]);
+          const [rebalance, setRebalance] = useState({ memberId:'', amount:'80000', mode:'gap' });
+          const [reportPeriod, setReportPeriod] = useState('month');
+          const [goalDraft, setGoalDraft] = useState(null);
+          const [memberRename, setMemberRename] = useState({});
+          const [accountRename, setAccountRename] = useState({ from:'', to:'' });
+          const [feeDiscountDraft, setFeeDiscountDraft] = useState({});
+          const exportedThisSessionRef = useRef(false);
+          const forceSaveRef = useRef(false);
           
           const pendingActionRef = useRef(null);
           const pendingImportRef = useRef(null);
@@ -983,6 +1340,20 @@
             };
             checkSecurity();
 
+            const targetsRef = doc(db, 'artifacts', appId, 'users', userId, 'settings', 'allocationTargets');
+            const unsubTargets = onSnapshot(targetsRef, (snap) => {
+              setAllocationTargets(snap.exists() && snap.data().targets ? snap.data().targets : {});
+            }, (error) => { console.error('allocationTargets', error); });
+
+            const unsubAppSettings = onSnapshot(doc(db,'artifacts',appId,'users',userId,'settings','appSettings'), (snap)=>{
+              setAppSettings(snap.exists() ? snap.data() : {});
+            }, (e)=>console.error('appSettings',e));
+            const subCollection = (name, setter) => onSnapshot(collection(db,'artifacts',appId,'users',userId,name),
+              (snap)=>setter(snap.docs.map(d=>({id:d.id,...d.data()}))), (e)=>console.error(name,e));
+            const unsubEvents = subCollection('events', setEvents);
+            const unsubSnapshots = subCollection('snapshots', setSnapshots);
+            const unsubAudit = subCollection('auditLogs', setAuditLogs);
+
             const onDataError = (label) => (error) => {
               console.error(label, error);
               setLoading(false);
@@ -1022,13 +1393,13 @@
                 setHistoryLoaded(true);
             }, onDataError('priceHistory'));
 
-            return () => { unsubMembers(); unsubHoldings(); unsubHistory(); };
+            return () => { unsubMembers(); unsubHoldings(); unsubHistory(); unsubTargets(); unsubAppSettings(); unsubEvents(); unsubSnapshots(); unsubAudit(); };
           }, [user]);
 
           useEffect(() => {
               if (!historyLoaded || allHoldings.length === 0 || !user) return;
               const userId = user.uid;
-              const uniqueSymbols = [...new Set(allHoldings.map(h => h.symbol))];
+              const uniqueSymbols = [...new Set(allHoldings.filter(h=>!h.deletedAt).map(h => h.symbol))];
               const symbolsToFetch = uniqueSymbols.filter(sym => !historyAttemptedRef.current.has(sym) && (!historicalPrices[sym] || Object.keys(historicalPrices[sym]).length < 10));
               
               if (symbolsToFetch.length === 0) return;
@@ -1123,7 +1494,7 @@
           };
 
           const holdings = useMemo(() => {
-            let filtered = allHoldings.filter(h => {
+            let filtered = allHoldings.filter(h => !h.deletedAt).filter(h => {
               const yearMatch = (h.year || currentYear) === activeYear;
               if (!yearMatch) return false;
               if (listFilter.memberId && h.memberId !== listFilter.memberId) return false;
@@ -1132,13 +1503,17 @@
               const hMonth = parseInt(h.date?.split('-')[1] || 0, 10);
               return hMonth === activeMonth;
             });
+            if (detailFilters.account) filtered = filtered.filter(h => String(h.account||'未指定帳戶') === detailFilters.account);
+            if (detailFilters.category) filtered = filtered.filter(h => (h.category || inferAssetCategory(h.symbol,h.name)) === detailFilters.category);
+            if (detailFilters.lentOnly) filtered = filtered.filter(h => Number(h.lentShares) > 0);
+            if (detailFilters.unknownOnly) filtered = filtered.filter(h => h.costUnknown);
             return filtered.sort((a, b) => new Date(b.date) - new Date(a.date));
-          }, [allHoldings, activeYear, activeMonth, currentYear, listFilter]);
+          }, [allHoldings, activeYear, activeMonth, currentYear, listFilter, detailFilters]);
 
           // 目前持股永遠以全部年份交易彙整；年份/月份只篩選明細與已實現損益年度。
           const aggregatedHoldings = useMemo(
-            () => aggregateHoldingsData(allHoldings, members, activeYear, getLocalYMD()),
-            [allHoldings, members, activeYear]
+            () => aggregateHoldingsData(allHoldings, members, activeYear, getLocalYMD(), events),
+            [allHoldings, members, activeYear, events]
           );
 
           const totalDailyProfit = useMemo(() => aggregatedHoldings.reduce((sum, h) => sum + (h.dailyProfit || 0), 0), [aggregatedHoldings]);
@@ -1158,8 +1533,238 @@
                   name, value, percent: totalAssetValue > 0 ? (value / totalAssetValue) * 100 : 0
               })).sort((a,b) => b.value - a.value);
           }, [aggregatedHoldings, totalAssetValue]);
-          const familyGoal = 60000000;
+          const familyGoal = Number(appSettings.goal?.targetValue) || 60000000;
           const familyGoalPercent = Math.min(100, familyGoal > 0 ? (totalAssetValue / familyGoal) * 100 : 0);
+
+          const getMemberTarget = (member) => {
+              if (Object.prototype.hasOwnProperty.call(allocationTargets, member.id)) {
+                  return allocationTargets[member.id] || null;
+              }
+              return getDefaultAllocationTarget(member.name);
+          };
+          const memberAllocationGaps = useMemo(() => members.map(member => ({
+              member,
+              ...computeMemberAllocationGap(aggregatedHoldings.filter(h => h.memberId === member.id), getMemberTarget(member), member.name)
+          })), [members, aggregatedHoldings, allocationTargets]);
+
+
+          // ===== v4 衍生資料與操作 =====
+          const money = (v) => hideAmounts ? '•••' : formatCurrency(v);
+          const num = (v) => hideAmounts ? '•••' : formatNumber(v);
+          const activeHoldings = useMemo(() => allHoldings.filter(h => !h.deletedAt), [allHoldings]);
+          const deletedHoldings = useMemo(() => allHoldings.filter(h => h.deletedAt), [allHoldings]);
+          const goalPath = useMemo(() => computeGoalPath(appSettings.goal, totalAssetValue, getLocalYMD()), [appSettings.goal, totalAssetValue]);
+          const milestones = useMemo(() => computeMilestones(aggregatedHoldings, members), [aggregatedHoldings, members]);
+          const stress = useMemo(() => computeStressTest(aggregatedHoldings, members), [aggregatedHoldings, members]);
+          const netInvestedInfo = useMemo(() => computeNetInvested(activeHoldings, events), [activeHoldings, events]);
+          const dividendTotal = useMemo(() => events.filter(e=>!e.deletedAt && e.type==='dividend')
+              .reduce((s,e)=>s+(Number(e.amount)||0)-(Number(e.tax)||0)-(Number(e.fee)||0),0), [events]);
+          const dividendYear = useMemo(() => events.filter(e=>!e.deletedAt && e.type==='dividend' && String(e.date).slice(0,4)===String(activeYear))
+              .reduce((s,e)=>s+(Number(e.amount)||0)-(Number(e.tax)||0)-(Number(e.fee)||0),0), [events, activeYear]);
+          const lendingIncome = useMemo(() => events.filter(e=>!e.deletedAt && e.type==='lending' && e.action==='income')
+              .reduce((s,e)=>s+(Number(e.amount)||0),0), [events]);
+          const totalRealizedAll = useMemo(() => aggregatedHoldings.reduce((s,h)=>s+h.realizedProfit,0), [aggregatedHoldings]);
+          const totalReturnAmount = totalRealizedAll + totalUnrealizedProfit + dividendTotal + lendingIncome;
+          const totalReturnPercent = netInvestedInfo.netInvested > 0 ? totalReturnAmount / netInvestedInfo.netInvested * 100 : 0;
+          const xirr = useMemo(() => netInvestedInfo.incomplete ? null : computeXirr(netInvestedInfo.flows, totalAssetValue, getLocalYMD()), [netInvestedInfo, totalAssetValue]);
+          const feeStatsYear = useMemo(() => computeFeeStats(activeHoldings, events, activeYear), [activeHoldings, events, activeYear]);
+          const top5 = useMemo(() => topHoldingsBySymbol(aggregatedHoldings, totalAssetValue, 5), [aggregatedHoldings, totalAssetValue]);
+          const snapshotRows = useMemo(() => summarizeSnapshots(snapshots), [snapshots]);
+          const accountsList = useMemo(() => [...new Set(activeHoldings.map(h=>String(h.account||'未指定帳戶')))], [activeHoldings]);
+          const manualStale = useMemo(() => aggregatedHoldings.filter(h=>h.shares>0 && h.priceSource==='手動市價' && h.priceTimestamp && (Date.now()/1000 - h.priceTimestamp) > 7*86400), [aggregatedHoldings]);
+          const todoHoldings = useMemo(() => aggregatedHoldings.filter(h=>h.shares>0 && (h.unknownShares>0 || h.lentShares>0)), [aggregatedHoldings]);
+          const backupInfo = appSettings.backup || {};
+          const lastBackupAt = backupInfo.lastExportedAt ? new Date(backupInfo.lastExportedAt) : null;
+          const hasUnbackedChanges = useMemo(() => {
+              if (!lastBackupAt) return activeHoldings.length > 0;
+              const t = lastBackupAt.getTime();
+              return [...activeHoldings, ...events].some(x => x.updatedAt && new Date(x.updatedAt).getTime() > t);
+          }, [activeHoldings, events, appSettings.backup]);
+          const backupStale = !lastBackupAt || (Date.now() - lastBackupAt.getTime() > 30*86400000) || hasUnbackedChanges;
+          const frequentSymbols = useMemo(() => {
+              const counts = {};
+              activeHoldings.forEach(h=>{ counts[h.symbol]=(counts[h.symbol]||0)+1; });
+              return Object.entries(counts).sort((a,b)=>b[1]-a[1]).slice(0,6).map(([symbol])=>symbol);
+          }, [activeHoldings]);
+          const rebalanceMember = members.find(m=>m.id===rebalance.memberId) || members[0];
+          const rebalanceResult = useMemo(() => rebalanceMember
+              ? computeRebalance(aggregatedHoldings.filter(h=>h.memberId===rebalanceMember.id), getMemberTarget(rebalanceMember), Number(rebalance.amount)||0, rebalance.mode)
+              : { total:0, rows:[] }, [rebalance, rebalanceMember, aggregatedHoldings, allocationTargets]);
+
+          const logAudit = async (action, summary) => {
+              if (!user) return;
+              try { await addDoc(collection(db,'artifacts',appId,'users',user.uid,'auditLogs'),
+                  { action, summary: String(summary).slice(0,300), createdAt: new Date().toISOString() }); } catch(e) { console.error('audit',e); }
+          };
+          const saveAppSettings = async (patch, message) => {
+              if (!user) return;
+              await setDoc(doc(db,'artifacts',appId,'users',user.uid,'settings','appSettings'),
+                  { ...patch, updatedAt: Math.floor(Date.now()/1000) }, { merge:true });
+              if (message) showAlert(message, '成功');
+          };
+          // PIN 閒置自動上鎖
+          useEffect(() => {
+              const minutes = Number(appSettings.pinIdleMinutes);
+              if (!hasPin || !isAuthenticated || !minutes || minutes <= 0) return;
+              let timer;
+              const reset = () => { clearTimeout(timer); timer = setTimeout(()=>{ setIsAuthenticated(false); }, minutes*60000); };
+              const evts = ['click','keydown','touchstart'];
+              evts.forEach(e=>window.addEventListener(e, reset));
+              reset();
+              return () => { clearTimeout(timer); evts.forEach(e=>window.removeEventListener(e, reset)); };
+          }, [hasPin, isAuthenticated, appSettings.pinIdleMinutes]);
+          useEffect(() => {
+              document.documentElement.classList.toggle('dark', darkMode);
+              document.body.style.backgroundColor = darkMode ? '#0f172a' : '';
+              document.documentElement.style.fontSize = fontScale + '%';
+          }, [darkMode, fontScale]);
+
+          const openEditForGroup = (group) => {
+              const tx = activeHoldings.filter(h=>h.memberId===group.memberId && h.symbol===group.symbol && String(h.account||'未指定帳戶')===group.account)
+                  .sort((a,b)=>String(b.date).localeCompare(String(a.date)))[0];
+              if (!tx) return;
+              setEditingHolding(tx);
+              setHoldingForm({ memberId:tx.memberId, symbol:tx.symbol, name:tx.name||'', shares:String(Math.abs(tx.shares)), price:tx.costUnknown?'':String(tx.price??''),
+                  fee:String(tx.fee??'1'), tax:tx.tax!=null?String(tx.tax):'', account:tx.account||'', category:tx.category||'',
+                  lentShares:tx.lentShares?String(tx.lentShares):'', costUnknown:tx.costUnknown===true, manualPrice:'', date:tx.date,
+                  type:tx.shares>0?'buy':'sell', note:tx.note||'', year:String(tx.date).slice(0,4) });
+              setIsAddHoldingOpen(true);
+          };
+          const copyLastHolding = () => {
+              const last = [...activeHoldings].sort((a,b)=>String(b.date).localeCompare(String(a.date)) || String(b.createdAt||'').localeCompare(String(a.createdAt||'')))[0];
+              if (!last) { showAlert('尚無交易可複製','提示'); return; }
+              setEditingHolding(null);
+              setHoldingForm({ memberId:last.memberId, symbol:last.symbol, name:last.name||'', shares:String(Math.abs(last.shares)),
+                  price:'', fee:String(last.fee??'1'), tax:'', account:last.account||'', category:last.category||'',
+                  lentShares:'', costUnknown:false, manualPrice:'', date:getLocalYMD(), type:last.shares>0?'buy':'sell', note:last.note||'', year:currentYear });
+              setIsAddHoldingOpen(true);
+          };
+          const applyFeeEstimate = () => {
+              const amount = (Number(holdingForm.price)||0) * (Number(holdingForm.shares)||0);
+              if (amount <= 0) return;
+              const discount = (appSettings.feeDiscounts||{})[holdingForm.account];
+              setHoldingForm(prev=>({ ...prev, fee:String(estimateFee(amount, discount)) }));
+          };
+          const handleSaveEvent = async () => {
+              if (!user) return;
+              const f = eventForm;
+              if (!f.memberId) { showAlert('請選擇成員','輸入錯誤'); return; }
+              if (!isValidYmd(f.date)) { showAlert('日期不合法','輸入錯誤'); return; }
+              const symbol = String(f.symbol||'').trim().toUpperCase();
+              if (!/^[A-Z0-9.]{1,20}$/.test(symbol)) { showAlert('代號不合法','輸入錯誤'); return; }
+              const payload = { type:f.type, memberId:f.memberId, account:String(f.account||'').trim(), symbol,
+                  name:String(f.name||'').trim() || STOCK_DICTIONARY[symbol] || symbol, date:f.date,
+                  note:String(f.note||'').trim(), updatedAt:new Date().toISOString() };
+              if (f.type==='dividend') {
+                  payload.amount=Number(f.amount); payload.tax=Number(f.tax)||0; payload.fee=Number(f.fee)||0;
+                  if (!Number.isFinite(payload.amount) || payload.amount<0) { showAlert('股利金額不合法','輸入錯誤'); return; }
+              } else if (f.type==='corporate') {
+                  payload.action=f.action; payload.ratio=f.ratio===''?null:Number(f.ratio);
+                  payload.cashReturned=Number(f.cashReturned)||0;
+                  if (payload.ratio!==null && (!Number.isFinite(payload.ratio)||payload.ratio<=0)) { showAlert('比例需大於 0（新股數÷舊股數）','輸入錯誤'); return; }
+                  if (f.action!=='capitalReduction' && !payload.ratio) { showAlert('請填比例（新股數÷舊股數，例如 22 分割填 22、配股 10% 填 1.1）','輸入錯誤'); return; }
+              } else {
+                  payload.action=f.action; payload.shares=Number(f.shares)||0; payload.amount=Number(f.amount)||0;
+                  if (f.action!=='income' && payload.shares<=0) { showAlert('請填出借/還券股數','輸入錯誤'); return; }
+              }
+              try {
+                  if (editingEvent) await updateDoc(doc(db,'artifacts',appId,'users',user.uid,'events',editingEvent.id), payload);
+                  else await addDoc(collection(db,'artifacts',appId,'users',user.uid,'events'), { ...payload, createdAt:new Date().toISOString() });
+                  await logAudit(editingEvent?'修改事件':'新增事件', `${payload.type} ${symbol} ${f.date}`);
+                  if (f.type==='lending' && f.action==='return') showAlert('還券已記錄。若這批成本未知，請到待辦清單點入補均價（取消勾選成本未知並填成交單價）。','提醒');
+                  setIsEventOpen(false); setEditingEvent(null);
+              } catch(e) { showAlert('儲存失敗：'+e.message,'錯誤'); }
+          };
+          const saveSnapshot = async (priceOverrides) => {
+              if (!user) return;
+              const today = getLocalYMD();
+              const byMember = {}; const byCategory = {}; let total = 0;
+              aggregatedHoldings.forEach(h=>{
+                  const price = priceOverrides && priceOverrides[h.symbol] ? priceOverrides[h.symbol] : h.currentPrice;
+                  const value = h.shares>0 && price>0 ? h.shares*price : 0;
+                  total += value;
+                  byMember[h.memberId]=(byMember[h.memberId]||0)+value;
+                  byCategory[h.category]=(byCategory[h.category]||0)+value;
+              });
+              await setDoc(doc(db,'artifacts',appId,'users',user.uid,'snapshots',today),
+                  { date:today, total:Math.round(total), byMember, byCategory, updatedAt:new Date().toISOString() }, { merge:true });
+          };
+          const handleBatchSave = async () => {
+              if (!user) return;
+              const rows = batchRows.filter(r=>r.symbol || r.shares || r.price);
+              const errors = [];
+              const payloads = rows.map((r,i)=>{
+                  const symbol=String(r.symbol||'').trim().toUpperCase();
+                  const shares=Number(r.shares), price=Number(r.price), fee=r.fee===''?estimateFee(price*shares,(appSettings.feeDiscounts||{})[r.account]):Number(r.fee);
+                  if (!r.memberId) errors.push(`第${i+1}列未選成員`);
+                  if (!/^[A-Z0-9.]{1,20}$/.test(symbol)) errors.push(`第${i+1}列代號不合法`);
+                  if (!isValidYmd(r.date)) errors.push(`第${i+1}列日期不合法`);
+                  if (!(shares>0) || !(price>0)) errors.push(`第${i+1}列股數/價格需大於0`);
+                  const type=r.type||'buy';
+                  const tax=type==='sell' ? estimateSellTax(symbol, r.category||inferAssetCategory(symbol,''), price*shares) : 0;
+                  return { memberId:r.memberId, symbol, name:STOCK_DICTIONARY[symbol]||symbol, account:String(r.account||'').trim(),
+                      category:r.category||inferAssetCategory(symbol,''), shares:type==='buy'?shares:-shares, price, fee:String(fee||0), tax,
+                      cost:type==='buy'?price+fee/shares:price-(fee+tax)/shares, costUnknown:false, lentShares:0,
+                      note:String(r.note||'').trim(), date:r.date, year:r.date.slice(0,4),
+                      createdAt:new Date().toISOString(), updatedAt:new Date().toISOString() };
+              });
+              const sellCheck = {};
+              payloads.forEach(pl=>{
+                  const key=`${pl.memberId}|${pl.account||'未指定帳戶'}|${pl.symbol}`;
+                  if (sellCheck[key]===undefined) {
+                      const g=aggregatedHoldings.find(h=>h.memberId===pl.memberId && h.symbol===pl.symbol && h.account===(pl.account||'未指定帳戶'));
+                      sellCheck[key]=g?g.shares:0;
+                  }
+                  sellCheck[key]+=pl.shares;
+                  if (sellCheck[key] < -0.000001) errors.push(`${pl.symbol} 賣出超過持有股數`);
+              });
+              if (errors.length) { showAlert(errors.join('\n'),'輸入錯誤'); return; }
+              if (!payloads.length) { showAlert('沒有可儲存的列','提示'); return; }
+              try {
+                  await commitBatchOperations(payloads.map(data=>({ type:'set',
+                      ref:doc(collection(db,'artifacts',appId,'users',user.uid,'holdings')), data })));
+                  await logAudit('批次新增交易', `${payloads.length} 筆`);
+                  setIsBatchOpen(false); setBatchRows([]);
+                  showAlert(`已新增 ${payloads.length} 筆交易`,'成功');
+              } catch(e) { showAlert('批次儲存失敗：'+e.message,'錯誤'); }
+          };
+
+          useEffect(() => {
+              if (!isSettingsOpen) return;
+              const drafts = {};
+              members.forEach(member => {
+                  const t = getMemberTarget(member) || {};
+                  drafts[member.id] = Object.fromEntries(TARGET_CATEGORIES.map(cat => [cat, t[cat] !== undefined ? String(t[cat]) : '']));
+              });
+              setTargetDrafts(drafts);
+          }, [isSettingsOpen]);
+
+          const saveAllocationTarget = async (member, target) => {
+              if (!user) return;
+              try {
+                  setProcessingSettings(true);
+                  await setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'allocationTargets'),
+                      { targets: { [member.id]: target }, updatedAt: Math.floor(Date.now() / 1000) }, { merge: true });
+                  showAlert(target ? `已儲存「${member.name}」的配置目標。` : `已清空「${member.name}」的配置目標。`, "成功");
+              } catch (e) {
+                  showAlert("儲存配置目標失敗：" + e.message, "錯誤");
+              } finally { setProcessingSettings(false); }
+          };
+          const handleSaveAllocationTarget = (member) => {
+              const draft = targetDrafts[member.id] || {};
+              const target = {};
+              TARGET_CATEGORIES.forEach(cat => {
+                  const raw = String(draft[cat] ?? '').trim();
+                  if (raw !== '') target[cat] = Number(raw);
+              });
+              if (Object.keys(target).length === 0) { showAlert("請至少填一個類別的目標百分比，或用「清空目標」。", "輸入錯誤"); return; }
+              const errors = validateAllocationTarget(target);
+              if (errors.length > 0) { showAlert(errors.join("\n"), "輸入錯誤"); return; }
+              handleAuthRequired(() => saveAllocationTarget(member, target));
+          };
+          const handleClearAllocationTarget = (member) => {
+              handleAuthRequired(() => saveAllocationTarget(member, null));
+          };
 
           const trendData = useMemo(() => {
             if (members.length === 0) return [];
@@ -1180,11 +1785,20 @@
 
             const priceMap = {};
             allHoldings.forEach(h => { if(h.currentPrice) priceMap[h.symbol] = h.currentPrice; });
-            const sortedTxs = [...allHoldings].sort((a, b) => new Date(a.date) - new Date(b.date));
+            const sortedTxs = [...allHoldings].filter(h=>!h.deletedAt).sort((a, b) => new Date(a.date) - new Date(b.date));
+            const sortedEvents = [...events].filter(e=>!e.deletedAt && e.type==='corporate' && Number(e.ratio)>0).sort((a,b)=>new Date(a.date)-new Date(b.date));
+            let eventIndex = 0;
+            const applyEventsUntil = (dateLimit) => {
+                while (eventIndex < sortedEvents.length && new Date(sortedEvents[eventIndex].date) < dateLimit) {
+                    const e = sortedEvents[eventIndex++];
+                    if (portfolios[e.memberId] && portfolios[e.memberId][e.symbol] > 0) portfolios[e.memberId][e.symbol] *= Number(e.ratio);
+                }
+            };
             const portfolios = {};
             members.forEach(m => portfolios[m.id] = {});
 
             let txIndex = 0;
+            applyEventsUntil(startDate);
             while(txIndex < sortedTxs.length) {
                 const tx = sortedTxs[txIndex];
                 if (new Date(tx.date) < startDate) {
@@ -1201,6 +1815,7 @@
                 if (!isTradingDay(d)) continue;
                 
                 const dateStr = getLocalYMD(d);
+                applyEventsUntil(new Date(d.getTime() + 86400000));
                 while(txIndex < sortedTxs.length) {
                     const tx = sortedTxs[txIndex];
                     if (tx.date === dateStr || new Date(tx.date) < d) {
@@ -1240,7 +1855,7 @@
                 data.push(dataPoint);
             }
             return data;
-          }, [allHoldings, activeYear, members, mainTimeRange, historicalPrices]);
+          }, [allHoldings, activeYear, members, mainTimeRange, historicalPrices, events]);
 
           const allocationData = useMemo(() => {
              return members.map((member, index) => {
@@ -1288,17 +1903,17 @@
               }
           };
 
-          const handleUpdatePrices = async () => {
+          const handleUpdatePrices = async (onlySymbols) => {
             if (!user || allHoldings.length === 0) return;
             if (hasPin && !isAuthenticated) {
-               pendingActionRef.current = handleUpdatePrices;
+               pendingActionRef.current = () => handleUpdatePrices(onlySymbols);
                setShowUnlockModal(true);
                return;
             }
             setUpdatingPrices(true);
             setPriceUpdateMsg("正在更新即時股價與歷史曲線...");
             try {
-                const activeSymbols = [...new Set(aggregatedHoldings.filter(h => h.shares > 0).map(h => h.symbol))];
+                const activeSymbols = [...new Set(aggregatedHoldings.filter(h => h.shares > 0).map(h => h.symbol))].filter(sym => !Array.isArray(onlySymbols) || onlySymbols.includes(sym));
                 if (activeSymbols.length === 0) {
                     setPriceUpdateMsg("目前無持有中的股票需更新");
                     return;
@@ -1311,7 +1926,7 @@
                 const stageStockUpdate = (symbol, price, changePercent, source) => {
                     const numPrice = Number(price);
                     if (!Number.isFinite(numPrice) || numPrice <= 0 || updatedSymbols.has(symbol)) return false;
-                    allHoldings.filter(h => h.symbol === symbol).forEach(docData => {
+                    allHoldings.filter(h => !h.deletedAt && h.symbol === symbol).forEach(docData => {
                         operations.push({
                             type: 'update',
                             ref: doc(db, 'artifacts', appId, 'users', user.uid, 'holdings', docData.id),
@@ -1372,6 +1987,8 @@
 
                 if (operations.length > 0) await commitBatchOperations(operations);
                 const failedSymbols = activeSymbols.filter(sym => !updatedSymbols.has(sym));
+                setFailedSymbols(failedSymbols);
+                if (updatedSymbols.size > 0) { try { await saveSnapshot(updatedDataMap); } catch(e) { console.error('snapshot', e); } }
                 if (updatedSymbols.size > 0) {
                     setPriceUpdateMsg(failedSymbols.length
                         ? `更新完成：${updatedSymbols.size} 檔成功，${failedSymbols.length} 檔查不到現價（${failedSymbols.join('、')}），已保留舊價或標示市價未知`
@@ -1441,9 +2058,8 @@
              if (!Number.isFinite(numTax) || numTax < 0) { showAlert("交易稅不能是負數", "輸入錯誤"); return; }
 
              if (holdingForm.type === 'sell') {
-                 const available = allHoldings
-                     .filter(h => h.id !== editingHolding?.id && h.memberId === holdingForm.memberId && h.symbol === symbol && String(h.account || '').trim() === account)
-                     .reduce((sum, h) => sum + (Number(h.shares) || 0), 0);
+                 const group = aggregatedHoldings.find(h => h.memberId === holdingForm.memberId && h.symbol === symbol && h.account === (account || '未指定帳戶'));
+                 const available = group ? group.shares : 0;
                  if (numShares > available + 0.000001) {
                      showAlert(`賣出股數超過此成員在此帳戶的持有股數（目前 ${formatNumber(Math.max(0, available))} 股）`, "無法儲存");
                      return;
@@ -1478,9 +2094,20 @@
                  payload.lastUpdateTimestamp = payload.priceTimestamp;
              }
 
+             if (!editingHolding && !forceSaveRef.current) {
+                 const dup = activeHoldings.some(h => h.memberId===payload.memberId && String(h.account||'')===account && h.symbol===symbol
+                     && h.date===payload.date && Number(h.shares)===payload.shares && Number(h.price)===numPrice);
+                 if (dup) {
+                     showConfirm('已有完全相同的交易（成員、帳戶、代號、日期、股數、價格相同）。若是合法的第二筆，按確定放行儲存。',
+                         () => { forceSaveRef.current = true; handleSaveHolding(); }, '疑似重複交易');
+                     return;
+                 }
+             }
+             forceSaveRef.current = false;
              try {
                  if (editingHolding) await updateDoc(doc(db, 'artifacts', appId, 'users', userId, 'holdings', editingHolding.id), payload);
                  else await addDoc(collection(db, 'artifacts', appId, 'users', userId, 'holdings'), payload);
+                 await logAudit(editingHolding ? '修改交易' : '新增交易', `${symbol} ${payload.date}`);
                  setIsAddHoldingOpen(false);
                  setEditingHolding(null);
                  resetForm();
@@ -1494,7 +2121,8 @@
              if (!user || !deleteConfirm) return;
              const userId = user.uid;
              try {
-                await deleteDoc(doc(db, 'artifacts', appId, 'users', userId, 'holdings', deleteConfirm.id));
+                await updateDoc(doc(db, 'artifacts', appId, 'users', userId, 'holdings', deleteConfirm.id), { deletedAt: new Date().toISOString() });
+                await logAudit('刪除交易（軟刪除）', deleteConfirm.id);
                 setDeleteConfirm(null);
              } catch (error) {
                 console.error("Delete failed:", error);
@@ -1540,30 +2168,42 @@
           };
 
           const handleExportData = async () => {
-            if(!user) return;
+            if(!user) return false;
             const userId = user.uid;
             try {
                 setProcessingSettings(true);
-                const membersSnap = await getDocs(collection(db, 'artifacts', appId, 'users', userId, 'members'));
-                const holdingsSnap = await getDocs(collection(db, 'artifacts', appId, 'users', userId, 'holdings'));
-                const historySnap = await getDocs(collection(db, 'artifacts', appId, 'users', userId, 'priceHistory'));
-                const data = {
-                  version: 2, exportedAt: new Date().toISOString(),
-                  members: membersSnap.docs.map(d => ({id: d.id, ...d.data()})),
-                  holdings: holdingsSnap.docs.map(d => ({id: d.id, ...d.data()})),
-                  priceHistory: historySnap.docs.map(d => ({id: d.id, ...d.data()}))
+                const fetchCol = async (name) => {
+                    const snap = await getDocs(collection(db, 'artifacts', appId, 'users', userId, name));
+                    return snap.docs.map(d => ({id: d.id, ...d.data()}));
                 };
-                
+                const [membersData, holdingsData, historyData, eventsData, snapshotsData, auditData] = await Promise.all(
+                    ['members','holdings','priceHistory','events','snapshots','auditLogs'].map(fetchCol));
+                const allocSnap = await getDoc(doc(db,'artifacts',appId,'users',userId,'settings','allocationTargets'));
+                const appSnap = await getDoc(doc(db,'artifacts',appId,'users',userId,'settings','appSettings'));
+                const data = {
+                  version: 3, exportedAt: new Date().toISOString(),
+                  members: membersData, holdings: holdingsData, priceHistory: historyData,
+                  events: eventsData, snapshots: snapshotsData, auditLogs: auditData,
+                  settings: {
+                      allocationTargets: allocSnap.exists() ? allocSnap.data() : null,
+                      appSettings: appSnap.exists() ? appSnap.data() : null
+                  }
+                };
                 const blob = new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'});
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
+                const stamp = new Date().toISOString().slice(0,16).replace(/[:T]/g,'-');
                 a.href = url;
-                a.download = `family-asset-backup-${new Date().toISOString().split('T')[0]}.json`;
+                a.download = `family-asset-backup-${stamp}-${holdingsData.length}tx-${eventsData.length}ev.json`;
                 a.click();
                 URL.revokeObjectURL(url);
+                exportedThisSessionRef.current = true;
+                await saveAppSettings({ backup: { lastExportedAt: new Date().toISOString(), holdings: holdingsData.length, events: eventsData.length } });
+                return true;
             } catch(e) {
                 console.error(e);
                 showAlert("匯出失敗：" + e.message, "錯誤");
+                return false;
             } finally { setProcessingSettings(false); }
           };
 
@@ -1573,21 +2213,27 @@
             try {
                 setProcessingSettings(true);
                 const operations = [];
-                data.members.forEach(m => {
-                    const {id, ...rest} = m;
-                    operations.push({ type: 'set', ref: doc(db, 'artifacts', appId, 'users', userId, 'members', id), data: rest });
+                const pushCol = (name, list) => (list || []).forEach(item => {
+                    const {id, ...rest} = item;
+                    operations.push({ type: 'set', ref: doc(db, 'artifacts', appId, 'users', userId, name, id), data: rest });
                 });
-                data.holdings.forEach(h => {
-                    const {id, ...rest} = h;
-                    operations.push({ type: 'set', ref: doc(db, 'artifacts', appId, 'users', userId, 'holdings', id), data: rest });
-                });
+                pushCol('members', data.members);
+                pushCol('holdings', data.holdings);
                 (data.priceHistory || []).forEach(h => {
                     if (!/^[A-Za-z0-9.]{1,20}$/.test(String(h.id || ''))) return;
                     const {id, ...rest} = h;
                     operations.push({ type: 'set', ref: doc(db, 'artifacts', appId, 'users', userId, 'priceHistory', id), data: rest });
                 });
+                pushCol('events', data.events);
+                pushCol('snapshots', data.snapshots);
+                pushCol('auditLogs', data.auditLogs);
+                if (data.settings?.allocationTargets) operations.push({ type:'set',
+                    ref: doc(db,'artifacts',appId,'users',userId,'settings','allocationTargets'), data: data.settings.allocationTargets });
+                if (data.settings?.appSettings) operations.push({ type:'set',
+                    ref: doc(db,'artifacts',appId,'users',userId,'settings','appSettings'), data: data.settings.appSettings });
                 await commitBatchOperations(operations);
-                showAlert(`成功匯入 ${data.members.length} 位成員與 ${data.holdings.length} 筆交易紀錄！`, "成功", () => window.location.reload());
+                await logAudit('匯入備份', `${data.members.length} 成員 ${data.holdings.length} 交易`);
+                showAlert(`成功匯入 ${data.members.length} 位成員、${data.holdings.length} 筆交易${data.events ? `、${data.events.length} 筆事件` : ''}！`, "成功", () => window.location.reload());
             } catch(e) {
                 showAlert("匯入失敗，未完成寫入：" + e.message, "錯誤");
             } finally {
@@ -1616,8 +2262,11 @@
                         return;
                     }
                     pendingImportRef.current = data;
+                    const preview = diffImportPreview(data, { members, holdings: allHoldings, priceHistory: Object.keys(historicalPrices).map(id=>({id})), events, snapshots, auditLogs });
+                    const line = (label, x) => `${label}：新增 ${x.added}、覆寫 ${x.overwritten}、相同 ${x.same}、目前有但檔案沒有 ${x.missing}`;
+                    const ow = preview.holdings.overwrittenLabels.length ? `\n覆寫交易（代號 日期）：${preview.holdings.overwrittenLabels.join('、')}` : '';
                     showConfirm(
-                        `將匯入 ${data.members.length} 位成員、${data.holdings.length} 筆交易。\n相同 id 的資料會被覆寫；目前已有、但備份檔沒有的資料不會被刪除（合併匯入）。\n建議先匯出目前備份。確定繼續？`,
+                        `匯入差異預覽（合併匯入，不會刪除檔案沒有的資料）：\n${line('成員',preview.members)}\n${line('交易',preview.holdings)}\n${line('事件',preview.events)}\n${line('快照',preview.snapshots)}\n設定：${preview.hasSettings ? '含配置目標/程式設定，將覆寫' : '舊備份不含設定'}${ow}\n建議先匯出目前備份。確定繼續？`,
                         () => executeImportData(pendingImportRef.current),
                         "確認匯入"
                     );
@@ -1648,8 +2297,9 @@
             try {
                 setProcessingSettings(true);
                 await commitBatchOperations(duplicateIds.map(id => ({
-                    type: 'delete',
-                    ref: doc(db, 'artifacts', appId, 'users', userId, 'holdings', id)
+                    type: 'update',
+                    ref: doc(db, 'artifacts', appId, 'users', userId, 'holdings', id),
+                    data: { deletedAt: new Date().toISOString() }
                 })));
                 showAlert(`已成功移除 ${duplicateIds.length} 筆完全重複資料。`, "成功");
             } catch(e) {
@@ -1662,7 +2312,7 @@
              try {
                  setProcessingSettings(true);
                  const snap = await getDocs(collection(db, 'artifacts', appId, 'users', user.uid, 'holdings'));
-                 const docs = snap.docs.map(d => ({id: d.id, ...d.data()}));
+                 const docs = snap.docs.map(d => ({id: d.id, ...d.data()})).filter(d=>!d.deletedAt);
                  const duplicateIds = findDuplicateHoldingIds(docs);
                  if (duplicateIds.length === 0) { showAlert("未發現完全重複的交易紀錄。", "完成"); return; }
                  showConfirm(
@@ -1681,26 +2331,31 @@
              try {
                 setProcessingSettings(true);
                 const operations = [];
-                for (const name of ['holdings', 'members', 'priceHistory']) {
+                for (const name of ['holdings', 'members', 'priceHistory', 'events', 'snapshots', 'auditLogs']) {
                     const snap = await getDocs(collection(db, 'artifacts', appId, 'users', userId, name));
                     snap.forEach(d => operations.push({ type: 'delete', ref: d.ref }));
                 }
                 await commitBatchOperations(operations);
-                showAlert("成員、交易與歷史股價已清空（登入與 PIN 設定保留）。", "成功", () => window.location.reload());
+                showAlert("成員、交易、事件、快照、操作紀錄與歷史股價已清空（登入、PIN 與設定保留）。", "成功", () => window.location.reload());
              } catch (e) {
                 showAlert("清空失敗：" + e.message, "錯誤");
              } finally { setProcessingSettings(false); }
           };
 
-          const handleClearData = () => {
-             showConfirm("⚠️ 危險操作警告！\n此操作將永久刪除所有成員、交易與歷史股價，且無法復原！\n請先匯出備份。確定要繼續嗎？", () => {
+          const handleClearData = async () => {
+             if (!exportedThisSessionRef.current) {
+                 showAlert("清空前必須先匯出備份，現在先幫你匯出。匯出完成後再按一次清空。", "先備份");
+                 await handleExportData();
+                 return;
+             }
+             showConfirm("⚠️ 危險操作警告！\n此操作將永久刪除所有成員、交易、事件、快照、操作紀錄與歷史股價，且無法復原！\n設定與 PIN 保留。確定要繼續嗎？", () => {
                  showConfirm("再次確認：您真的要清空嗎？", executeClearData, "最終確認");
                  return 'keep-open';
              }, "危險操作");
           };
 
           const handleExportExcel = () => {
-              if (aggregatedHoldings.length === 0 && allHoldings.length === 0) {
+              if (aggregatedHoldings.length === 0 && activeHoldings.length === 0) {
                   showAlert("目前沒有資料可匯出", "提示");
                   return;
               }
@@ -1731,7 +2386,7 @@
                   }));
 
                   // Sheet 2: Transactions
-                  const txData = allHoldings.map(h => ({
+                  const txData = activeHoldings.map(h => ({
                       '交易日期': h.date,
                       '年份': String(h.date || '').slice(0,4),
                       '成員': sanitizeSpreadsheetCell(members.find(m => m.id === h.memberId)?.name || '未知'),
@@ -1755,6 +2410,30 @@
 
                   XLSX.utils.book_append_sheet(wb, wsSummary, "持股總覽");
                   XLSX.utils.book_append_sheet(wb, wsTx, "交易明細");
+                  const memberSheet = members.map(m=>{
+                      const list=aggregatedHoldings.filter(h=>h.memberId===m.id);
+                      const ni=computeNetInvested(activeHoldings, events, m.id);
+                      return { '成員':sanitizeSpreadsheetCell(m.name),
+                          '市值':list.reduce((x,h)=>x+h.marketValue,0),
+                          '淨投入(12/16基準口徑)':Math.round(ni.netInvested),
+                          '已實現':Math.round(list.reduce((x,h)=>x+h.realizedProfit,0)),
+                          '未實現':Math.round(list.reduce((x,h)=>x+h.unrealizedProfit,0)),
+                          '股利累計':Math.round(events.filter(e=>!e.deletedAt&&e.type==='dividend'&&e.memberId===m.id).reduce((x,e)=>x+(Number(e.amount)||0)-(Number(e.tax)||0)-(Number(e.fee)||0),0)) };
+                  });
+                  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(memberSheet), "成員彙總");
+                  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(categoryAllocation.map(c=>({'類別':c.name,'市值':Math.round(c.value),'百分比':Number(c.percent.toFixed(2))}))), "類別配置");
+                  const targetSheet=[];
+                  memberAllocationGaps.forEach(({member,rows})=>rows.forEach(r=>targetSheet.push({
+                      '成員':sanitizeSpreadsheetCell(member.name),'類別':r.label,'目前市值':Math.round(r.value),
+                      '目前%':Number(r.percent.toFixed(2)),'目標%':r.targetPercent,'差距金額':r.gapAmount===null?'':Math.round(r.gapAmount)})));
+                  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(targetSheet), "配置目標差距");
+                  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(events.filter(e=>!e.deletedAt).map(e=>({
+                      '日期':e.date,'類型':e.type,'動作':e.action||'','成員':sanitizeSpreadsheetCell(members.find(m=>m.id===e.memberId)?.name||''),
+                      '帳戶':sanitizeSpreadsheetCell(e.account||''),'代號':sanitizeSpreadsheetCell(e.symbol||''),
+                      '金額':Number(e.amount)||0,'稅':Number(e.tax)||0,'費':Number(e.fee)||0,'比例':e.ratio??'','退現金':Number(e.cashReturned)||0,'股數':Number(e.shares)||0,
+                      '備註':sanitizeSpreadsheetCell(e.note||'')}))), "股利與事件");
+                  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(snapshotRows.map(sn=>({
+                      '日期':sn.date,'全家市值':sn.total,'較前次快照':sn.change??'','間隔天數':sn.gapDays}))), "每日快照");
 
                   XLSX.writeFile(wb, `家庭資產管家_報表_${getLocalYMD()}.xlsx`);
               } catch (e) {
@@ -1780,9 +2459,12 @@
                   const totalValue = mHoldings.reduce((sum, h) => sum + h.marketValue, 0);
                   const totalRealized = mHoldings.reduce((sum, h) => sum + h.realizedProfit, 0);
                   const totalUnrealized = mHoldings.reduce((sum, h) => sum + h.unrealizedProfit, 0);
-                  const totalProfit = totalRealized + totalUnrealized;
-                  const profitRatio = totalCost > 0 ? (totalProfit / totalCost) * 100 : 0;
-                  return { name: m.name, totalCost, totalValue, totalProfit, profitRatio };
+                  const mDividend = events.filter(e=>!e.deletedAt && e.type==='dividend' && e.memberId===m.id)
+                      .reduce((sum,e)=>sum+(Number(e.amount)||0)-(Number(e.tax)||0)-(Number(e.fee)||0),0);
+                  const mNet = computeNetInvested(activeHoldings, events, m.id).netInvested;
+                  const totalProfit = totalRealized + totalUnrealized + mDividend;
+                  const profitRatio = mNet > 0 ? (totalProfit / mNet) * 100 : 0;
+                  return { name: m.name, totalCost: mNet, totalValue, totalProfit, profitRatio, totalRealized, totalUnrealized, mDividend };
               }).filter(m => m.totalCost > 0 || m.totalValue > 0);
 
               // 建立一個隱藏的 DOM 元素來繪製精美的報表
@@ -1804,9 +2486,9 @@
                       <thead>
                           <tr style="background-color: #f8fafc; color: #475569; border-bottom: 2px solid #e2e8f0;">
                               <th style="padding: 16px 12px; text-align: left; font-size: 14px;">成員姓名</th>
-                              <th style="padding: 16px 12px; text-align: right; font-size: 14px;">投入總成本</th>
+                              <th style="padding: 16px 12px; text-align: right; font-size: 14px;">淨投入（12/16基準口徑）</th>
                               <th style="padding: 16px 12px; text-align: right; font-size: 14px;">當前總市值</th>
-                              <th style="padding: 16px 12px; text-align: right; font-size: 14px;">總損益 (已+未實現)</th>
+                              <th style="padding: 16px 12px; text-align: right; font-size: 14px;">總損益（已實現+未實現+股利）</th>
                               <th style="padding: 16px 12px; text-align: right; font-size: 14px;">總報酬率</th>
                           </tr>
                       </thead>
@@ -1982,6 +2664,7 @@
                             <RefreshCw size={20} className={updatingPrices ? "animate-spin" : ""}/>
                         </button>
                         <button onClick={() => handleAuthRequired(() => setIsAddMemberOpen(true))} className="p-2 text-slate-500 hover:bg-slate-100 rounded-full" aria-label="新增成員"><UserPlus size={20}/></button>
+                        <button onClick={() => setHideAmounts(v=>!v)} className="p-2 text-slate-500 hover:bg-slate-100 rounded-full text-xs font-bold" title="隱藏金額（僅畫面遮蔽，非加密）">{hideAmounts ? '顯示金額' : '隱藏金額'}</button>
                         <button onClick={() => handleAuthRequired(() => setIsSettingsOpen(true))} className="p-2 text-slate-500 hover:bg-slate-100 rounded-full"><Settings size={20}/></button>
                         {hasPin && (
                             <button 
@@ -2007,6 +2690,23 @@
 
               <main className="max-w-5xl mx-auto p-4 space-y-6">
                 {dataError && <div className="bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl px-4 py-3">{dataError}</div>}
+                {backupStale && activeHoldings.length > 0 && (
+                  <div className="bg-blue-50 border border-blue-200 text-blue-800 text-sm rounded-xl px-4 py-3 flex flex-wrap justify-between items-center gap-2">
+                    <span>{lastBackupAt ? `上次備份 ${lastBackupAt.toLocaleDateString('zh-TW')}${hasUnbackedChanges ? '，之後有新交易/事件未備份' : '，已超過 30 天'}` : '尚未匯出備份'}，建議匯出一次。</span>
+                    <button className="font-bold underline" onClick={() => handleAuthRequired(handleExportData)}>立即匯出備份</button>
+                  </div>
+                )}
+                {failedSymbols.length > 0 && (
+                  <div className="bg-amber-50 border border-amber-200 text-amber-800 text-sm rounded-xl px-4 py-3 flex flex-wrap justify-between items-center gap-2">
+                    <span>股價更新失敗：{failedSymbols.join('、')}</span>
+                    <button className="font-bold underline" onClick={() => handleAuthRequired(() => handleUpdatePrices(failedSymbols))}>只重試失敗標的</button>
+                  </div>
+                )}
+                {manualStale.length > 0 && (
+                  <div className="bg-amber-50 border border-amber-200 text-amber-800 text-sm rounded-xl px-4 py-3">
+                    手動市價超過 7 天未更新：{manualStale.map(h=>h.symbol).join('、')}，請確認是否仍正確。
+                  </div>
+                )}
                 {(missingPriceHoldings.length > 0 || stalePriceHoldings.length > 0 || unknownCostHoldings.length > 0 || oversellHoldings.length > 0) && (
                   <div className="bg-amber-50 border border-amber-200 text-amber-800 text-sm rounded-xl px-4 py-3 space-y-1">
                     {missingPriceHoldings.length > 0 && <div>有 {missingPriceHoldings.length} 筆持股查不到市價，未計入總市值：{missingPriceHoldings.map(h => h.symbol).join('、')}。可用「手動市價」補上。</div>}
@@ -2023,7 +2723,7 @@
                           <div>
                               <p className="text-blue-100 text-sm font-medium mb-1">總資產市值</p>
                               <div className="flex items-baseline gap-2">
-                                  <h2 className="text-3xl font-bold tracking-tight">{formatCurrency(totalAssetValue)}</h2>
+                                  <h2 className="text-3xl font-bold tracking-tight">{money(totalAssetValue)}</h2>
                                   <span className={`text-sm font-bold px-2 py-0.5 rounded-full ${totalProfitPercentage >= 0 ? 'bg-red-500/30 text-red-100' : 'bg-emerald-500/30 text-emerald-100'}`}>
                                       {totalProfitPercentage > 0 ? '+' : ''}{totalProfitPercentage.toFixed(2)}%
                                   </span>
@@ -2034,16 +2734,16 @@
                         <div className="grid grid-cols-3 gap-2 text-sm text-blue-100">
                            <div className="flex flex-col">
                                <span className="opacity-70 text-xs mb-1">已知投入成本</span> 
-                               <span className="font-bold text-base">{formatNumber(Math.round(totalCost))}</span>
+                               <span className="font-bold text-base">{num(Math.round(totalCost))}</span>
                            </div>
                            <div className="flex flex-col">
                                <span className="opacity-70 text-xs mb-1">未實現損益</span> 
-                               <span className="font-bold text-base">{formatNumber(Math.round(totalUnrealizedProfit))}</span>
+                               <span className="font-bold text-base">{num(Math.round(totalUnrealizedProfit))}</span>
                            </div>
                            <div className="flex flex-col">
                                <span className="opacity-70 text-xs mb-1">當日損益</span> 
                                <span className={`font-bold text-base ${totalDailyProfit >= 0 ? 'text-red-300' : 'text-emerald-300'}`}>
-                                   {totalDailyProfit > 0 ? '+' : ''}{formatNumber(Math.round(totalDailyProfit))}
+                                   {totalDailyProfit > 0 ? '+' : ''}{num(Math.round(totalDailyProfit))}
                                </span>
                            </div>
                         </div>
@@ -2051,7 +2751,7 @@
 
                       <Card className="p-5 flex flex-col justify-between">
                          <div className="flex justify-between items-start">
-                            <div><p className="text-slate-500 text-sm font-medium mb-1">已實現損益 ({activeYear}年)</p><h2 className={`text-2xl font-bold ${aggregatedHoldings.reduce((sum, h) => sum + h.realizedProfit, 0) >= 0 ? 'text-red-500' : 'text-emerald-500'}`}>{formatCurrency(totalRealizedSelectedYear)}</h2></div>
+                            <div><p className="text-slate-500 text-sm font-medium mb-1">已實現損益 ({activeYear}年)</p><h2 className={`text-2xl font-bold ${aggregatedHoldings.reduce((sum, h) => sum + h.realizedProfit, 0) >= 0 ? 'text-red-500' : 'text-emerald-500'}`}>{money(totalRealizedSelectedYear)}</h2></div>
                             <div className="bg-emerald-50 p-2 rounded-lg"><PieChartIcon size={24} className="text-emerald-500"/></div>
                          </div>
                          <div className="mt-2 text-xs text-slate-400">買賣價差（已扣手續費與交易稅，不含股利）</div>
@@ -2069,7 +2769,7 @@
                                        <Pie data={allocationData} innerRadius={35} outerRadius={55} paddingAngle={5} dataKey="value">
                                          {allocationData.map((entry, index) => <Cell key={`cell-${index}`} fill={entry.color} />)}
                                        </Pie>
-                                       <RechartsTooltip formatter={(val) => formatCurrency(val)} />
+                                       <RechartsTooltip formatter={(val) => money(val)} />
                                      </PieChart>
                                    </ResponsiveContainer>
                                 ) : <div className="text-slate-400 text-xs flex items-center justify-center h-full">尚無資料</div>}
@@ -2107,7 +2807,7 @@
                           <p className="text-slate-500 text-sm font-medium">全家六千萬目標</p>
                           <p className="text-2xl font-bold text-slate-800">{familyGoalPercent.toFixed(1)}%</p>
                         </div>
-                        <p className="text-sm text-slate-500">目前 {formatCurrency(totalAssetValue)}，還差 {formatCurrency(Math.max(0, familyGoal - totalAssetValue))}</p>
+                        <p className="text-sm text-slate-500">目前 {money(totalAssetValue)}，還差 {money(Math.max(0, familyGoal - totalAssetValue))}</p>
                       </div>
                       <div className="h-3 bg-slate-100 rounded-full overflow-hidden" role="progressbar" aria-valuenow={Math.round(familyGoalPercent)} aria-valuemin="0" aria-valuemax="100">
                         <div className="h-full bg-blue-600 rounded-full" style={{ width: `${familyGoalPercent}%` }}></div>
@@ -2125,6 +2825,221 @@
                         </div>
                       )}
                     </Card>
+
+
+                    <Card className="p-5">
+                      <div className="flex flex-col sm:flex-row sm:justify-between sm:items-end gap-1 mb-3">
+                        <p className="text-slate-500 text-sm font-medium">配置目標差距</p>
+                        <p className="text-xs text-slate-400">以各成員目前總市值為分母，僅呈現與目標的距離</p>
+                      </div>
+                      {memberAllocationGaps.length === 0 ? (
+                        <p className="text-slate-400 text-sm">尚無成員資料</p>
+                      ) : (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          {memberAllocationGaps.map(({ member, total, rows, hasUnknownPrice, hasTarget }) => (
+                            <div key={member.id} className="border border-slate-200 rounded-xl p-4 bg-white">
+                              <div className="flex flex-wrap justify-between items-center gap-2 mb-2">
+                                <span className="font-bold text-slate-800">{member.name}</span>
+                                <span className="text-xs text-slate-500">{money(total)}{hasTarget ? '' : '・未設定目標'}</span>
+                              </div>
+                              {hasUnknownPrice && (
+                                <p className="text-xs text-amber-600 bg-amber-50 rounded-lg px-2 py-1 mb-2">有市價未知部位未計入，以下差距為估算</p>
+                              )}
+                              {rows.length === 0 ? (
+                                <p className="text-slate-400 text-sm">尚無持股</p>
+                              ) : rows.map(row => (
+                                <div key={row.category} className="py-1.5 border-b border-slate-50 last:border-0">
+                                  <div className="flex flex-wrap justify-between items-baseline gap-x-3 gap-y-0.5">
+                                    <span className="text-sm text-slate-700 font-medium">{row.label}</span>
+                                    <span className="text-sm text-slate-800 tabular-nums">{money(row.value)}</span>
+                                  </div>
+                                  <div className="flex flex-wrap justify-between items-baseline gap-x-3 gap-y-0.5 text-xs">
+                                    <span className="text-slate-500 tabular-nums">目前 {row.percent.toFixed(1)}%{row.targetPercent !== null ? `／目標 ${row.targetPercent}%` : ''}</span>
+                                    {row.targetPercent !== null && (
+                                      <span className={row.status === '已達標' ? 'text-emerald-600 font-medium tabular-nums' : 'text-slate-600 font-medium tabular-nums'}>
+                                        {row.status === '已達標' ? '已達標' : `${row.status} ${Math.abs(row.gapPoints).toFixed(1)} 個百分點（${money(Math.abs(row.gapAmount))}）`}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </Card>
+
+
+                    <details className="bg-white rounded-xl shadow-sm border border-slate-100 p-5">
+                      <summary className="font-bold text-slate-800 cursor-pointer">六千萬路徑對照與里程碑</summary>
+                      <div className="mt-3 space-y-3 text-sm">
+                        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                          <div><p className="text-slate-400 text-xs">基準路徑今日應達</p><p className="font-bold">{money(Math.round(goalPath.baselineToday))}</p></div>
+                          <div><p className="text-slate-400 text-xs">超前／落後</p><p className={`font-bold ${goalPath.gap>=0?'text-red-500':'text-emerald-600'}`}>{goalPath.gap>=0?'超前 ':'落後 '}{money(Math.round(Math.abs(goalPath.gap)))}</p></div>
+                          <div><p className="text-slate-400 text-xs">剩餘所需年化</p><p className="font-bold">{goalPath.requiredRate===null?'—':(goalPath.requiredRate*100).toFixed(2)+'%'}</p></div>
+                          <div><p className="text-slate-400 text-xs">基準路徑年化</p><p className="font-bold">{goalPath.baselineRate===null?'—':(goalPath.baselineRate*100).toFixed(2)+'%'}</p></div>
+                        </div>
+                        <p className="text-xs text-slate-400">起點 {goalPath.settings.startDate}、每月投入 {money(goalPath.settings.monthlyContribution)}、目標 {money(goalPath.settings.targetValue)}、{goalPath.settings.years} 年（可在系統設定修改）。情境為假設試算，非報酬保證。</p>
+                        <div className="flex flex-wrap gap-2">
+                          {goalPath.scenarios.map(sc=>(
+                            <span key={sc.rate} className="bg-slate-100 rounded-full px-3 py-1 text-xs">年化 {(sc.rate*100).toFixed(0)}%：{sc.months===null?'100 年內未達':`約 ${Math.floor(sc.arrivalYear)} 年到達`}</span>
+                          ))}
+                        </div>
+                        {milestones.map(ms=>(
+                          <div key={ms.symbol}>
+                            <div className="flex justify-between text-xs mb-1"><span className="font-medium">{ms.symbol} 里程碑（本人跨帳戶）</span><span>{ms.lots.toFixed(1)} / {ms.targetLots} 張，還差 {ms.remainingLots.toFixed(1)} 張</span></div>
+                            <div className="h-2 bg-slate-100 rounded-full overflow-hidden"><div className="h-full bg-amber-500" style={{width:`${ms.percent}%`}}></div></div>
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+
+                    <details className="bg-white rounded-xl shadow-sm border border-slate-100 p-5">
+                      <summary className="font-bold text-slate-800 cursor-pointer">投入本金、總報酬與股利</summary>
+                      <div className="mt-3 grid grid-cols-2 md:grid-cols-4 gap-3 text-sm">
+                        <div><p className="text-slate-400 text-xs">淨投入（12/16基準口徑）</p><p className="font-bold">{money(Math.round(netInvestedInfo.netInvested))}</p></div>
+                        <div><p className="text-slate-400 text-xs">目前市值</p><p className="font-bold">{money(Math.round(totalAssetValue))}</p></div>
+                        <div><p className="text-slate-400 text-xs">總報酬（已+未+股利+借券）</p><p className={`font-bold ${totalReturnAmount>=0?'text-red-500':'text-emerald-600'}`}>{money(Math.round(totalReturnAmount))}（{totalReturnPercent.toFixed(1)}%）</p></div>
+                        <div><p className="text-slate-400 text-xs">XIRR 年化</p><p className="font-bold">{xirr===null?'無法計算（成本未知或期間太短）':(xirr*100).toFixed(2)+'%'}</p></div>
+                        <div><p className="text-slate-400 text-xs">已實現（全部）</p><p className="font-bold">{money(Math.round(totalRealizedAll))}</p></div>
+                        <div><p className="text-slate-400 text-xs">未實現</p><p className="font-bold">{money(Math.round(totalUnrealizedProfit))}</p></div>
+                        <div><p className="text-slate-400 text-xs">股利累計／{activeYear}年</p><p className="font-bold">{money(Math.round(dividendTotal))}／{money(Math.round(dividendYear))}</p></div>
+                        <div><p className="text-slate-400 text-xs">{activeYear} 手續費+稅</p><p className="font-bold">{money(Math.round(feeStatsYear.total))}（佔交易額 {feeStatsYear.ratio.toFixed(2)}%）</p></div>
+                      </div>
+                      <p className="text-xs text-slate-400 mt-2">淨投入＝買進支出－賣出收入－股利－借券收入－減資退現金；期初部位以 12/16 基準成本計入。{netInvestedInfo.incomplete?'有成本未知部位，淨投入與 XIRR 不完整。':''}股利為實收口徑（已扣記錄的稅費，二代健保補充保費請自行填入稅欄）。</p>
+                      <div className="flex flex-wrap gap-2 mt-3">
+                        <Button variant="secondary" className="text-sm" onClick={()=>handleAuthRequired(()=>{ setEditingEvent(null); setEventForm({type:'dividend',action:'split',memberId:members[0]?.id||'',account:'',symbol:'',name:'',date:getLocalYMD(),amount:'',tax:'',fee:'',ratio:'',cashReturned:'',shares:'',note:''}); setIsEventOpen(true); })}>新增股利／公司行動／出借事件</Button>
+                        <Button variant="secondary" className="text-sm" onClick={()=>handleAuthRequired(()=>{ setBatchRows([{memberId:members[0]?.id||'',type:'buy',date:getLocalYMD(),symbol:'',shares:'',price:'',fee:'',account:'',category:'',note:''}]); setIsBatchOpen(true); })}>批次輸入交易</Button>
+                        <Button variant="secondary" className="text-sm" onClick={()=>handleAuthRequired(copyLastHolding)}>複製上一筆交易</Button>
+                      </div>
+                      {events.filter(e=>!e.deletedAt).length>0 && (
+                        <div className="mt-3 space-y-1 max-h-48 overflow-y-auto">
+                          {[...events].filter(e=>!e.deletedAt).sort((a,b)=>String(b.date).localeCompare(String(a.date))).slice(0,30).map(e=>(
+                            <button key={e.id} className="w-full text-left text-xs bg-slate-50 hover:bg-slate-100 rounded-lg px-3 py-2 flex justify-between gap-2"
+                              onClick={()=>handleAuthRequired(()=>{ setEditingEvent(e); setEventForm({type:e.type,action:e.action||'split',memberId:e.memberId,account:e.account||'',symbol:e.symbol||'',name:e.name||'',date:e.date,amount:e.amount??'',tax:e.tax??'',fee:e.fee??'',ratio:e.ratio??'',cashReturned:e.cashReturned??'',shares:e.shares??'',note:e.note||''}); setIsEventOpen(true); })}>
+                              <span>{e.date} {e.type==='dividend'?'股利':e.type==='corporate'?'公司行動':'出借'} {e.symbol} {members.find(m=>m.id===e.memberId)?.name||''}</span>
+                              <span>{e.type==='dividend'?money(Math.round((Number(e.amount)||0)-(Number(e.tax)||0)-(Number(e.fee)||0))):e.type==='corporate'?(e.ratio?`比例 ${e.ratio}`:''):e.action==='income'?money(e.amount||0):`${e.action==='lend'?'出借':'還券'} ${num(e.shares||0)} 股`}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </details>
+
+                    <details className="bg-white rounded-xl shadow-sm border border-slate-100 p-5">
+                      <summary className="font-bold text-slate-800 cursor-pointer">新資金再平衡試算（只買不賣）</summary>
+                      <div className="mt-3 space-y-3 text-sm">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <select value={rebalanceMember?.id||''} onChange={e=>setRebalance({...rebalance,memberId:e.target.value})} className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg">
+                            {members.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}
+                          </select>
+                          <input type="number" min="0" inputMode="decimal" value={rebalance.amount} onChange={e=>setRebalance({...rebalance,amount:e.target.value})} className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg" placeholder="投入金額" />
+                          <select value={rebalance.mode} onChange={e=>setRebalance({...rebalance,mode:e.target.value})} className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg">
+                            <option value="gap">優先補缺口</option>
+                            <option value="target">照目標比例</option>
+                          </select>
+                        </div>
+                        {rebalanceResult.rows.length===0 ? <p className="text-slate-400">此成員未設定配置目標，無法試算。</p> :
+                          rebalanceResult.rows.map(r=>(
+                            <div key={r.category} className="flex flex-wrap justify-between gap-2 border-b border-slate-50 py-1.5">
+                              <span>{r.category}</span>
+                              <span className="tabular-nums">建議買入 {money(Math.round(r.buy))}，買後 {r.afterPercent.toFixed(1)}%{r.targetPercent!==null?`／目標 ${r.targetPercent}%`:''}</span>
+                            </div>
+                          ))}
+                        <p className="text-xs text-slate-400">僅試算類別金額，不下單、不指定標的。</p>
+                      </div>
+                    </details>
+
+                    <details className="bg-white rounded-xl shadow-sm border border-slate-100 p-5">
+                      <summary className="font-bold text-slate-800 cursor-pointer">曝險、壓力測試與集中度</summary>
+                      <div className="mt-3 space-y-3 text-sm">
+                        <p>全家有效曝險 {money(Math.round(stress.family.exposure))}（正二×2＋其他×1），曝險倍率 {stress.family.leverage.toFixed(2)} 倍（不含借貸）。</p>
+                        <div className="grid grid-cols-3 gap-2">
+                          {stress.family.scenarios.map(sc=>(
+                            <div key={sc.drop} className="bg-slate-50 rounded-lg p-3 text-center">
+                              <p className="text-xs text-slate-400">大盤跌 {(sc.drop*100).toFixed(0)}%</p>
+                              <p className="font-bold text-emerald-600">-{money(Math.round(sc.loss))}</p>
+                              <p className="text-xs">剩 {money(Math.round(sc.remaining))}</p>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="space-y-1">
+                          {stress.members.filter(x=>x.value>0).map(x=>(
+                            <div key={x.member.id} className="flex flex-wrap justify-between gap-2 text-xs">
+                              <span>{x.member.name} 曝險 {x.leverage.toFixed(2)} 倍</span>
+                              <span>跌20% 約 -{money(Math.round(x.scenarios[1].loss))}</span>
+                            </div>
+                          ))}
+                        </div>
+                        <p className="text-xs text-slate-400">粗估限制：正二以單日 2 倍近似、個股 beta 不等於 1、兩支正二追蹤指數不同，未計借貸與價格未知部位。</p>
+                        <div>
+                          <p className="font-medium mb-1">全家前五大持股</p>
+                          {top5.map(h=>(
+                            <div key={h.symbol} className="flex justify-between py-1 border-b border-slate-50">
+                              <span>{h.name} {h.symbol}{h.percent>=25?' ⚠️ 單一標的超過 25%':''}</span>
+                              <span className="tabular-nums">{money(Math.round(h.value))}（{h.percent.toFixed(1)}%）</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </details>
+
+                    <details className="bg-white rounded-xl shadow-sm border border-slate-100 p-5">
+                      <summary className="font-bold text-slate-800 cursor-pointer">待辦：出借與成本未知</summary>
+                      <div className="mt-3 space-y-2 text-sm">
+                        {todoHoldings.length===0 ? <p className="text-slate-400">目前沒有出借或成本未知部位。</p> :
+                          todoHoldings.map(h=>(
+                            <button key={h.key} className="w-full text-left bg-slate-50 hover:bg-slate-100 rounded-lg px-3 py-2 flex flex-wrap justify-between gap-2"
+                              onClick={()=>handleAuthRequired(()=>openEditForGroup(h))}>
+                              <span>{h.memberName} {h.symbol} {h.account}</span>
+                              <span>{h.lentShares>0?`出借 ${num(h.lentShares)} 股 `:''}{h.unknownShares>0?`成本未知 ${num(h.unknownShares)} 股`:''}，點入編輯</span>
+                            </button>
+                          ))}
+                      </div>
+                    </details>
+
+                    <details className="bg-white rounded-xl shadow-sm border border-slate-100 p-5">
+                      <summary className="font-bold text-slate-800 cursor-pointer">每日快照、變化日曆與月／季報</summary>
+                      <div className="mt-3 space-y-3 text-sm">
+                        <div className="flex flex-wrap gap-2 items-center">
+                          <Button variant="secondary" className="text-sm" onClick={()=>handleAuthRequired(async()=>{ await saveSnapshot(); showAlert('已儲存今日快照','成功'); })}>儲存今日快照</Button>
+                          <select value={reportPeriod} onChange={e=>setReportPeriod(e.target.value)} className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg">
+                            <option value="month">月報</option><option value="quarter">季報</option>
+                          </select>
+                          <span className="text-xs text-slate-400">更新股價成功後也會自動存當日快照；沒開程式的日子沒有快照，缺口會標示。</span>
+                        </div>
+                        {snapshotRows.length===0 ? <p className="text-slate-400">尚無快照。</p> : (()=> {
+                          const now=new Date(); const monthsBack=reportPeriod==='month'?1:3;
+                          const from=new Date(now.getFullYear(), now.getMonth()-monthsBack+1, 1);
+                          const fromYmd=getLocalYMD(from);
+                          const periodSnaps=snapshotRows.filter(sn=>sn.date>=fromYmd);
+                          const first=periodSnaps[0], last=periodSnaps[periodSnaps.length-1];
+                          const periodTx=activeHoldings.filter(h=>h.date>=fromYmd);
+                          const periodDiv=events.filter(e=>!e.deletedAt&&e.type==='dividend'&&e.date>=fromYmd)
+                              .reduce((s,e)=>s+(Number(e.amount)||0)-(Number(e.tax)||0)-(Number(e.fee)||0),0);
+                          const periodNet=computeNetInvested(periodTx, events.filter(e=>e.date>=fromYmd)).netInvested;
+                          return (
+                            <div className="space-y-2">
+                              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                                <div><p className="text-xs text-slate-400">期間市值變化</p><p className="font-bold">{first&&last?money(Math.round(last.total-first.total)):'快照不足'}</p></div>
+                                <div><p className="text-xs text-slate-400">期間淨投入</p><p className="font-bold">{money(Math.round(periodNet))}</p></div>
+                                <div><p className="text-xs text-slate-400">期間股利</p><p className="font-bold">{money(Math.round(periodDiv))}</p></div>
+                                <div><p className="text-xs text-slate-400">路徑超前／落後</p><p className="font-bold">{money(Math.round(goalPath.gap))}</p></div>
+                              </div>
+                              <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5">
+                                {snapshotRows.slice(-28).map(sn=>(
+                                  <div key={sn.id} className={`rounded-lg p-2 text-center text-xs ${sn.change===null?'bg-slate-50':sn.change>=0?'bg-red-50':'bg-emerald-50'}`} title={sn.gapDays>3?`與前次快照間隔 ${sn.gapDays} 天（缺口）`:''}>
+                                    <div className="text-slate-400">{sn.date.slice(5)}</div>
+                                    <div className="font-bold tabular-nums">{hideAmounts?'•••':num(Math.round(sn.total/10000))+'萬'}</div>
+                                    <div className="tabular-nums">{sn.change===null?'—':(sn.change>=0?'+':'')+(hideAmounts?'•••':num(Math.round(sn.change)))}{sn.gapDays>3?' *':''}</div>
+                                  </div>
+                                ))}
+                              </div>
+                              <p className="text-xs text-slate-400">* 與前次快照間隔超過 3 天，該段變化含多日漲跌與投入。配置現況見上方類別百分比與配置目標差距。</p>
+                            </div>
+                          );
+                        })()}
+                      </div>
+                    </details>
 
                     <Card className="p-6">
                       <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center mb-4 gap-2">
@@ -2161,7 +3076,7 @@
                             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#E2E8F0"/>
                             <XAxis dataKey="date" axisLine={false} tickLine={false} tick={{fill: '#64748B', fontSize: 11}} tickFormatter={formatAxisDate} minTickGap={30} />
                             <YAxis hide={false} axisLine={false} tickLine={false} tick={{fill: '#64748B', fontSize: 11}} tickFormatter={formatAxisValue} domain={['auto', 'auto']} width={45} />
-                            <RechartsTooltip formatter={(value, name) => [formatCurrency(value), name]} labelFormatter={formatAxisDate} contentStyle={{ borderRadius: '8px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' }} />
+                            <RechartsTooltip formatter={(value, name) => [money(value), name]} labelFormatter={formatAxisDate} contentStyle={{ borderRadius: '8px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' }} />
                             <Legend verticalAlign="top" height={36}/>
                             <Brush dataKey="date" height={30} stroke="#cbd5e1" tickFormatter={formatAxisDate} fill="#f8fafc" />
                             {members.map((member, index) => (
@@ -2182,6 +3097,18 @@
                           </div>
                        </div>
                        
+                       {holdingViewMode === 'detail' && (
+                         <div className="px-4 pt-3 flex flex-wrap gap-2 items-center text-sm">
+                            <select value={detailFilters.account} onChange={e=>setDetailFilters({...detailFilters,account:e.target.value})} className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg">
+                              <option value="">全部帳戶</option>{accountsList.map(a=><option key={a} value={a}>{a}</option>)}
+                            </select>
+                            <select value={detailFilters.category} onChange={e=>setDetailFilters({...detailFilters,category:e.target.value})} className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg">
+                              <option value="">全部類別</option>{ASSET_CATEGORIES.map(c=><option key={c} value={c}>{c}</option>)}
+                            </select>
+                            <label className="flex items-center gap-1"><input type="checkbox" checked={detailFilters.lentOnly} onChange={e=>setDetailFilters({...detailFilters,lentOnly:e.target.checked})}/> 出借中</label>
+                            <label className="flex items-center gap-1"><input type="checkbox" checked={detailFilters.unknownOnly} onChange={e=>setDetailFilters({...detailFilters,unknownOnly:e.target.checked})}/> 成本未知</label>
+                         </div>
+                       )}
                        {holdingViewMode === 'summary' ? (
                          <div className="p-4 space-y-6">
                             {members.map((m, i) => {
@@ -2202,15 +3129,15 @@
                                                 <h4 className="font-bold text-slate-700 text-base">{m.name}</h4>
                                             </div>
                                             <div className="flex flex-wrap items-center gap-4 text-sm">
-                                                <span className="text-slate-500">市值 <span className="font-bold text-slate-800 ml-1">{formatCurrency(mTotalValue)}</span></span>
+                                                <span className="text-slate-500">市值 <span className="font-bold text-slate-800 ml-1">{money(mTotalValue)}</span></span>
                                                 <span className="text-slate-500">未實現 
                                                     <span className={`font-bold ml-1 ${mTotalProfit >= 0 ? 'text-red-500' : 'text-emerald-500'}`}>
-                                                        {mTotalProfit > 0 ? '+' : ''}{formatNumber(Math.round(mTotalProfit))} ({mProfitPercent.toFixed(1)}%)
+                                                        {mTotalProfit > 0 ? '+' : ''}{num(Math.round(mTotalProfit))} ({mProfitPercent.toFixed(1)}%)
                                                     </span>
                                                 </span>
                                                 <span className="text-slate-500">當日損益 
                                                     <span className={`font-bold ml-1 ${mTotalDailyProfit >= 0 ? 'text-red-500' : 'text-emerald-500'}`}>
-                                                        {mTotalDailyProfit > 0 ? '+' : ''}{formatNumber(Math.round(mTotalDailyProfit))}
+                                                        {mTotalDailyProfit > 0 ? '+' : ''}{num(Math.round(mTotalDailyProfit))}
                                                     </span>
                                                 </span>
                                             </div>
@@ -2251,10 +3178,10 @@
                                                           >
                                                               <td className="p-3 pl-4">
                                                                   <div className="font-bold text-slate-800">{h.name}</div>
-                                                                  <div className="text-xs text-slate-400">{h.symbol} · {h.account} · {h.category}{h.lentShares > 0 ? ` · 出借 ${formatNumber(h.lentShares)} 股` : ''}{h.unknownShares > 0 ? ' · 成本未知' : ''}</div>
+                                                                  <div className="text-xs text-slate-400">{h.symbol} · {h.account} · {h.category}{h.lentShares > 0 ? ` · 出借 ${num(h.lentShares)} 股` : ''}{h.unknownShares > 0 ? ' · 成本未知' : ''}</div>
                                                               </td>
-                                                              <td className="p-3 text-right">{formatNumber(h.shares)}</td>
-                                                              <td className="p-3 text-right text-slate-500">{h.avgCost === null ? '成本未知' : formatNumber(h.avgCost.toFixed(1))}</td>
+                                                              <td className="p-3 text-right">{num(h.shares)}</td>
+                                                              <td className="p-3 text-right text-slate-500">{h.avgCost === null ? '成本未知' : num(h.avgCost.toFixed(1))}</td>
                                                               <td className="p-3 text-right">
                                                                   <div className="font-medium">{h.hasPrice ? h.currentPrice : '市價未知'}</div>
                                                                   {h.hasPrice && h.isPriceStale && <div className="text-xs text-amber-600">價格非今日</div>}
@@ -2262,15 +3189,15 @@
                                                                       <div className={`text-xs ${h.dailyChangePercent > 0 ? 'text-red-500' : 'text-emerald-500'}`}>{h.dailyChangePercent > 0 ? '+' : ''}{h.dailyChangePercent.toFixed(2)}%</div>
                                                                   )}
                                                               </td>
-                                                              <td className="p-3 text-right font-medium text-slate-800">{h.hasPrice ? formatNumber(h.marketValue) : '未知'}</td>
+                                                              <td className="p-3 text-right font-medium text-slate-800">{h.hasPrice ? num(h.marketValue) : '未知'}</td>
                                                               <td className={`p-3 text-right font-medium ${h.unrealizedProfit >= 0 ? 'text-red-500' : 'text-emerald-500'}`}>
-                                                                  {h.unknownShares > 0 && h.knownShares === 0 ? '成本未知' : formatNumber(h.unrealizedProfit)}
+                                                                  {h.unknownShares > 0 && h.knownShares === 0 ? '成本未知' : num(h.unrealizedProfit)}
                                                                   <div className="text-xs opacity-75">{h.unknownShares > 0 ? '已知部分 ' : ''}{h.unrealizedProfitPercent.toFixed(1)}%</div>
                                                               </td>
                                                               <td className={`p-3 text-right font-medium ${h.dailyProfit >= 0 ? 'text-red-500' : 'text-emerald-500'}`}>
-                                                                  {h.dailyProfit > 0 ? '+' : ''}{formatNumber(Math.round(h.dailyProfit))}
+                                                                  {h.dailyProfit > 0 ? '+' : ''}{num(Math.round(h.dailyProfit))}
                                                               </td>
-                                                              <td className={`p-3 text-right ${h.realizedProfit >= 0 ? 'text-red-500' : 'text-emerald-500'}`}>{formatNumber(h.realizedProfit)}</td>
+                                                              <td className={`p-3 text-right ${h.realizedProfit >= 0 ? 'text-red-500' : 'text-emerald-500'}`}>{num(h.realizedProfit)}</td>
                                                               <td className="p-3 text-center">
                                                                   <button 
                                                                       onClick={(e) => { e.stopPropagation(); handleAuthRequired(() => handleDrillDown(h.memberId, h.symbol)); }} 
@@ -2360,10 +3287,10 @@
                                                              >
                                                                 <td className="p-3 pl-4 text-slate-500 whitespace-nowrap">{h.date}</td>
                                                                 <td className="p-3"><span className={`px-2 py-0.5 rounded text-xs font-bold ${isBuy ? 'bg-red-100 text-red-700' : 'bg-emerald-100 text-emerald-700'}`}>{isBuy ? '買進' : '賣出'}</span></td>
-                                                                <td className="p-3"><div className="font-bold text-slate-800">{h.name}</div><div className="text-xs text-slate-400">{h.symbol} · {h.account || '未指定帳戶'} · {h.category || inferAssetCategory(h.symbol, h.name)}{Number(h.lentShares) > 0 ? ` · 出借 ${formatNumber(h.lentShares)} 股` : ''}{h.note ? ` · ${h.note}` : ''}</div></td>
-                                                                <td className="p-3 text-right">{formatNumber(Math.abs(h.shares))}</td>
-                                                                <td className="p-3 text-right text-slate-500">{h.costUnknown ? '成本未知' : formatNumber(h.price)}</td>
-                                                                <td className="p-3 text-right font-medium text-slate-700">{h.costUnknown ? '未知' : formatNumber(Math.abs(h.shares * h.price))}</td>
+                                                                <td className="p-3"><div className="font-bold text-slate-800">{h.name}</div><div className="text-xs text-slate-400">{h.symbol} · {h.account || '未指定帳戶'} · {h.category || inferAssetCategory(h.symbol, h.name)}{Number(h.lentShares) > 0 ? ` · 出借 ${num(h.lentShares)} 股` : ''}{h.note ? ` · ${h.note}` : ''}</div></td>
+                                                                <td className="p-3 text-right">{num(Math.abs(h.shares))}</td>
+                                                                <td className="p-3 text-right text-slate-500">{h.costUnknown ? '成本未知' : num(h.price)}</td>
+                                                                <td className="p-3 text-right font-medium text-slate-700">{h.costUnknown ? '未知' : num(Math.abs(h.shares * h.price))}</td>
                                                                 <td className="p-3 text-center">
                                                                    <button onClick={(e) => { e.stopPropagation(); handleAuthRequired(() => setDeleteConfirm({ id: h.id })); }} className="p-2 text-slate-300 hover:text-red-500 hover:bg-red-50 rounded-full transition-colors"><Trash2 size={16}/></button>
                                                                 </td>
@@ -2405,7 +3332,7 @@
                 isOpen={!!selectedMember}
                 onClose={() => setSelectedMember(null)}
                 member={selectedMember}
-                allHoldings={allHoldings}
+                allHoldings={activeHoldings}
                 year={activeYear}
                 historicalPrices={historicalPrices}
               />
@@ -2428,7 +3355,7 @@
                        <AlertTriangle size={24} />
                        <p className="font-medium text-sm">確定要刪除這筆交易紀錄嗎？</p>
                     </div>
-                    <p className="text-slate-500 text-sm">此動作無法復原，刪除後將從總資產中移除此筆交易的計算。</p>
+                    <p className="text-slate-500 text-sm">刪除後將從總資產中移除此筆計算；軟刪除保留 30 天，可在系統設定還原。</p>
                     <div className="flex gap-3 pt-2">
                        <Button variant="ghost" onClick={() => setDeleteConfirm(null)} className="flex-1">取消</Button>
                        <Button variant="danger" onClick={executeDelete} className="flex-1">確認刪除</Button>
@@ -2471,6 +3398,151 @@
                        </div>
                     </div>
 
+
+                    <div className="pt-4 border-t border-slate-100">
+                       <h4 className="font-bold text-slate-800 mb-2 flex items-center gap-2"><PieChartIcon size={18} className="text-blue-500"/> 配置目標設定</h4>
+                       <p className="text-xs text-slate-400 mb-3">填各類別目標百分比（0–100，合計不超過 100），留空表示該類別不設目標。{hasPin && !isAuthenticated ? '編輯鎖定中，解鎖後才能修改。' : ''}</p>
+                       <div className="space-y-4">
+                         {members.map(member => {
+                            const draft = targetDrafts[member.id] || {};
+                            const draftSum = TARGET_CATEGORIES.reduce((sum, cat) => sum + (Number(draft[cat]) || 0), 0);
+                            const locked = hasPin && !isAuthenticated;
+                            return (
+                              <div key={member.id} className="border border-slate-200 rounded-xl p-3">
+                                <div className="flex flex-wrap justify-between items-center gap-2 mb-2">
+                                  <span className="font-medium text-slate-800 text-sm">{member.name}</span>
+                                  <span className={`text-xs tabular-nums ${draftSum > 100 ? 'text-red-500 font-bold' : 'text-slate-400'}`}>合計 {draftSum.toFixed(1)}%</span>
+                                </div>
+                                <div className="grid grid-cols-2 gap-2">
+                                  {TARGET_CATEGORIES.map(cat => (
+                                    <label key={cat} className="flex flex-col gap-1 text-xs text-slate-500">
+                                      {allocationCategoryLabel(cat, member.name)} %
+                                      <input type="number" min="0" max="100" step="0.1" inputMode="decimal" disabled={locked}
+                                        value={draft[cat] ?? ''}
+                                        onChange={e => setTargetDrafts(prev => ({ ...prev, [member.id]: { ...(prev[member.id] || {}), [cat]: e.target.value } }))}
+                                        className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50" />
+                                    </label>
+                                  ))}
+                                </div>
+                                <div className="flex gap-2 mt-3">
+                                  <Button variant="secondary" disabled={locked} isLoading={processingSettings} onClick={() => handleSaveAllocationTarget(member)} className="flex-1 justify-center text-sm">儲存目標</Button>
+                                  <Button variant="ghost" disabled={locked} onClick={() => handleClearAllocationTarget(member)} className="flex-1 justify-center text-sm text-slate-500">清空目標</Button>
+                                </div>
+                              </div>
+                            );
+                         })}
+                       </div>
+                    </div>
+
+
+                    <div className="pt-4 border-t border-slate-100 space-y-4">
+                       <h4 className="font-bold text-slate-800 flex items-center gap-2"><Settings size={18} className="text-blue-500"/> v4 設定</h4>
+                       <div className="flex flex-wrap gap-2">
+                          <Button variant="secondary" className="text-sm" onClick={()=>setDarkMode(v=>!v)}>{darkMode?'淺色模式':'深色模式'}</Button>
+                          <Button variant="secondary" className="text-sm" onClick={()=>setFontScale(v=>v>=120?90:v+10)}>字體 {fontScale}%</Button>
+                          <Button variant="secondary" className="text-sm" onClick={()=>setHideAmounts(v=>!v)}>{hideAmounts?'顯示金額':'隱藏金額'}</Button>
+                       </div>
+                       <p className="text-xs text-slate-400">隱藏金額只是畫面遮蔽、非加密；PIN 只鎖編輯，資產仍可查看。真正防線是 Google 登入與 Firestore 安全規則。</p>
+                       <div className="border border-slate-200 rounded-xl p-3 space-y-2">
+                          <p className="font-medium text-sm">六千萬路徑設定</p>
+                          {(() => { const g = goalDraft || { ...DEFAULT_GOAL_SETTINGS, ...(appSettings.goal||{}) }; return (
+                            <div className="grid grid-cols-2 gap-2 text-xs">
+                              <label>起點日期<input type="date" value={g.startDate} onChange={e=>setGoalDraft({...g,startDate:e.target.value})} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-sm"/></label>
+                              <label>起點市值<input type="number" value={g.startValue} onChange={e=>setGoalDraft({...g,startValue:e.target.value})} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-sm"/></label>
+                              <label>每月投入<input type="number" value={g.monthlyContribution} onChange={e=>setGoalDraft({...g,monthlyContribution:e.target.value})} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-sm"/></label>
+                              <label>目標金額<input type="number" value={g.targetValue} onChange={e=>setGoalDraft({...g,targetValue:e.target.value})} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-sm"/></label>
+                              <label>年限<input type="number" value={g.years} onChange={e=>setGoalDraft({...g,years:e.target.value})} className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-sm"/></label>
+                              <Button variant="secondary" className="text-sm self-end" onClick={()=>handleAuthRequired(()=>saveAppSettings({goal:{startDate:g.startDate,startValue:Number(g.startValue),monthlyContribution:Number(g.monthlyContribution),targetValue:Number(g.targetValue),years:Number(g.years)}},'路徑設定已儲存'))}>儲存路徑設定</Button>
+                            </div> ); })()}
+                       </div>
+                       <div className="border border-slate-200 rounded-xl p-3 space-y-2">
+                          <p className="font-medium text-sm">成員改名</p>
+                          {members.map(m=>(
+                            <div key={m.id} className="flex gap-2">
+                              <input value={memberRename[m.id] ?? m.name} onChange={e=>setMemberRename({...memberRename,[m.id]:e.target.value})} className="flex-1 px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-sm"/>
+                              <Button variant="secondary" className="text-sm" onClick={()=>handleAuthRequired(async()=>{
+                                  const name=String(memberRename[m.id]??m.name).trim();
+                                  if(!name||name.length>50){showAlert('名稱不合法','輸入錯誤');return;}
+                                  if (!Object.prototype.hasOwnProperty.call(allocationTargets, m.id) && getDefaultAllocationTarget(m.name)) {
+                                      await setDoc(doc(db,'artifacts',appId,'users',user.uid,'settings','allocationTargets'),
+                                          { targets:{[m.id]:getDefaultAllocationTarget(m.name)} }, { merge:true });
+                                  }
+                                  await updateDoc(doc(db,'artifacts',appId,'users',user.uid,'members',m.id),{name});
+                                  await logAudit('成員改名',`${m.name} -> ${name}`); showAlert('已改名（配置目標依成員 id 保存，不受影響）','成功');
+                              })}>改名</Button>
+                            </div>
+                          ))}
+                       </div>
+                       <div className="border border-slate-200 rounded-xl p-3 space-y-2">
+                          <p className="font-medium text-sm">帳戶改名／合併</p>
+                          <div className="grid grid-cols-2 gap-2">
+                            <select value={accountRename.from} onChange={e=>setAccountRename({...accountRename,from:e.target.value})} className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-sm">
+                              <option value="">選擇原帳戶</option>{accountsList.map(a=><option key={a} value={a}>{a}</option>)}
+                            </select>
+                            <input value={accountRename.to} onChange={e=>setAccountRename({...accountRename,to:e.target.value})} placeholder="新帳戶名稱" className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-sm"/>
+                          </div>
+                          <Button variant="secondary" className="text-sm w-full" onClick={()=>handleAuthRequired(async()=>{
+                              const from=accountRename.from, to=accountRename.to.trim();
+                              if(!from||!to){showAlert('請選原帳戶並填新名稱','輸入錯誤');return;}
+                              const targets=activeHoldings.filter(h=>String(h.account||'未指定帳戶')===from);
+                              await commitBatchOperations([
+                                  ...targets.map(h=>({type:'update',ref:doc(db,'artifacts',appId,'users',user.uid,'holdings',h.id),data:{account:to,updatedAt:new Date().toISOString()}})),
+                                  ...events.filter(e=>!e.deletedAt && String(e.account||'')===from).map(e=>({type:'update',ref:doc(db,'artifacts',appId,'users',user.uid,'events',e.id),data:{account:to,updatedAt:new Date().toISOString()}}))
+                              ]);
+                              await logAudit('帳戶改名/合併',`${from} -> ${to} (${targets.length}筆)`);
+                              showAlert(`已更新 ${targets.length} 筆交易帳戶`,'成功');
+                          })}>套用到全部交易</Button>
+                          <p className="font-medium text-sm pt-2">手續費折扣（% ，例如 2.8 折填 28）</p>
+                          {accountsList.map(a=>(
+                            <div key={a} className="flex gap-2 items-center text-sm"><span className="flex-1">{a}</span>
+                              <input type="number" min="0" max="100" value={feeDiscountDraft[a] ?? ((appSettings.feeDiscounts||{})[a] ?? '')}
+                                onChange={e=>setFeeDiscountDraft({...feeDiscountDraft,[a]:e.target.value})}
+                                className="w-24 px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-sm"/>
+                            </div>
+                          ))}
+                          <Button variant="secondary" className="text-sm w-full" onClick={()=>handleAuthRequired(()=>{
+                              const discounts={...(appSettings.feeDiscounts||{})};
+                              Object.entries(feeDiscountDraft).forEach(([a,v])=>{ if(v==='' ) delete discounts[a]; else discounts[a]=Number(v); });
+                              saveAppSettings({feeDiscounts:discounts},'手續費折扣已儲存');
+                          })}>儲存折扣</Button>
+                       </div>
+                       <div className="border border-slate-200 rounded-xl p-3 space-y-2">
+                          <p className="font-medium text-sm">PIN 自動上鎖（閒置分鐘，0=關閉）</p>
+                          <div className="flex gap-2">
+                            <input type="number" min="0" max="120" defaultValue={appSettings.pinIdleMinutes ?? 0} id="pin-idle-input" className="flex-1 px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-sm"/>
+                            <Button variant="secondary" className="text-sm" onClick={()=>handleAuthRequired(()=>saveAppSettings({pinIdleMinutes:Number(document.getElementById('pin-idle-input').value)||0},'自動上鎖已設定'))}>儲存</Button>
+                          </div>
+                       </div>
+                       <div className="border border-slate-200 rounded-xl p-3 space-y-2">
+                          <p className="font-medium text-sm">已刪除交易（軟刪除，30 天內可還原）</p>
+                          {deletedHoldings.length===0 ? <p className="text-xs text-slate-400">目前沒有已刪除交易。</p> :
+                            deletedHoldings.slice(0,20).map(h=>(
+                              <div key={h.id} className="flex justify-between items-center gap-2 text-xs bg-slate-50 rounded-lg px-3 py-2">
+                                <span>{h.date} {h.symbol} {members.find(m=>m.id===h.memberId)?.name||''}</span>
+                                <button className="font-bold text-blue-600" onClick={()=>handleAuthRequired(async()=>{
+                                    await updateDoc(doc(db,'artifacts',appId,'users',user.uid,'holdings',h.id),{deletedAt:null});
+                                    await logAudit('還原交易',h.id); showAlert('已還原','成功');
+                                })}>還原</button>
+                              </div>
+                            ))}
+                          <Button variant="ghost" className="text-sm w-full text-slate-500" onClick={()=>handleAuthRequired(async()=>{
+                              const cutoff=Date.now()-30*86400000;
+                              const old=deletedHoldings.filter(h=>new Date(h.deletedAt).getTime()<cutoff);
+                              if(!old.length){showAlert('沒有超過 30 天的已刪除交易','提示');return;}
+                              await commitBatchOperations(old.map(h=>({type:'delete',ref:doc(db,'artifacts',appId,'users',user.uid,'holdings',h.id)})));
+                              showAlert(`已永久刪除 ${old.length} 筆`,'成功');
+                          })}>清除超過 30 天的已刪除交易</Button>
+                       </div>
+                       <div className="border border-slate-200 rounded-xl p-3 space-y-1">
+                          <p className="font-medium text-sm">操作紀錄（最近 20 筆）</p>
+                          {[...auditLogs].sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt))).slice(0,20).map(log=>(
+                            <p key={log.id} className="text-xs text-slate-500">{String(log.createdAt||'').slice(0,16).replace('T',' ')} {log.action} {log.summary}</p>
+                          ))}
+                          {auditLogs.length===0 && <p className="text-xs text-slate-400">尚無紀錄。</p>}
+                       </div>
+                       <p className="text-xs text-slate-400">加入主畫面：手機瀏覽器選單「加入主畫面」即可像 app 開啟（需網路登入與同步；離線唯讀與 service worker 未實作，見功能說明）。</p>
+                    </div>
+
                     <div className="pt-4 border-t border-slate-100">
                        <h4 className="font-bold text-slate-800 mb-2 flex items-center gap-2"><ShieldCheck size={18} className="text-blue-500"/> 安全性設定</h4>
                        <div className="bg-slate-50 p-4 rounded-lg border border-slate-100">
@@ -2496,6 +3568,12 @@
                   <div className="flex flex-col gap-1"><label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">持有成員</label><select value={holdingForm.memberId} onChange={e => setHoldingForm({...holdingForm, memberId: e.target.value})} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"><option value="" disabled>選擇成員</option>{members.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</select></div>
                   <div className="flex gap-3"><div className="flex flex-col gap-1 w-full"><label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">交易日期</label><input type="date" value={holdingForm.date} onChange={e => { const newDate = e.target.value; const newYear = newDate ? newDate.split('-')[0] : holdingForm.year; setHoldingForm({ ...holdingForm, date: newDate, year: newYear }); }} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"/></div></div>
                   
+                  {frequentSymbols.length>0 && (
+                    <div className="flex flex-wrap gap-1.5 items-center text-xs"><span className="text-slate-400">常用標的</span>
+                      {frequentSymbols.map(sym=>(<button key={sym} className="bg-slate-100 hover:bg-blue-50 rounded-full px-2.5 py-1 font-medium" onClick={()=>setHoldingForm(prev=>({...prev,symbol:sym,name:STOCK_DICTIONARY[sym]||prev.name}))}>{sym}</button>))}
+                      <button className="text-blue-600 font-bold ml-1" onClick={copyLastHolding}>複製上一筆</button>
+                    </div>
+                  )}
                   <div className="grid grid-cols-2 gap-3">
                      <div className="flex flex-col gap-1 relative">
                         <Input label="股票代號" placeholder="例如：2330" value={holdingForm.symbol} onChange={e => setHoldingForm({...holdingForm, symbol: e.target.value})} onBlur={handleSymbolBlur} onKeyDown={handleSymbolKeyDown} />
@@ -2505,7 +3583,8 @@
                   </div>
                   
                   <div className="grid grid-cols-2 gap-3"><Input label="成交股數" type="number" min="0" step="any" inputMode="decimal" placeholder="1000" value={holdingForm.shares} onChange={e => setHoldingForm({...holdingForm, shares: e.target.value})} /><Input label="成交單價" type="number" min="0" step="any" inputMode="decimal" placeholder="500" value={holdingForm.price} onChange={e => setHoldingForm({...holdingForm, price: e.target.value})} /></div>
-                  <div className="grid grid-cols-2 gap-3"><Input label="手續費" type="number" min="0" step="any" inputMode="decimal" placeholder="20" value={holdingForm.fee} onChange={e => setHoldingForm({...holdingForm, fee: e.target.value})} /><div className="flex flex-col gap-1 justify-center"><span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">預估總金額</span><div className={`text-lg font-bold ${holdingForm.type === 'buy' ? 'text-red-600' : 'text-emerald-600'}`}>{formatNumber(calculateEstimate())}</div></div></div>
+                  <div className="grid grid-cols-2 gap-3"><div><Input label="手續費" type="number" min="0" step="any" inputMode="decimal" placeholder="20" value={holdingForm.fee} onChange={e => setHoldingForm({...holdingForm, fee: e.target.value})} />
+                     <button className="text-xs text-blue-600 font-medium mt-1" onClick={applyFeeEstimate}>依帳戶折扣估算手續費</button></div><div className="flex flex-col gap-1 justify-center"><span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">預估總金額</span><div className={`text-lg font-bold ${holdingForm.type === 'buy' ? 'text-red-600' : 'text-emerald-600'}`}>{num(calculateEstimate())}</div></div></div>
                   <div className="grid grid-cols-2 gap-3">
                      <div>
                         <Input label="帳戶 / 券商" placeholder="例如：國泰、凱基" value={holdingForm.account} onChange={e => setHoldingForm({...holdingForm, account: e.target.value})} list="account-options" />
@@ -2533,6 +3612,92 @@
                   )}
                   <Input label="手動市價（查不到價格時才填）" type="number" min="0" step="any" inputMode="decimal" placeholder="興櫃或查不到時填目前市價" value={holdingForm.manualPrice} onChange={e => setHoldingForm({...holdingForm, manualPrice: e.target.value})} />
                   <Input label="備註" placeholder="例如：定期定額、波段..." value={holdingForm.note} onChange={e => setHoldingForm({...holdingForm, note: e.target.value})} /><Button onClick={handleSaveHolding} className="w-full mt-2" variant={holdingForm.type === 'buy' ? 'buyActive' : 'sellActive'}><Save size={18} /> {editingHolding ? "儲存修改" : "確認新增"}</Button>
+                 </div>
+              </Modal>
+
+
+              <Modal isOpen={isEventOpen} onClose={() => { setIsEventOpen(false); setEditingEvent(null); }} title={editingEvent ? "編輯事件" : "新增股利／公司行動／出借事件"}>
+                 <div className="space-y-3">
+                  <div className="grid grid-cols-3 gap-2">
+                    {[['dividend','現金股利'],['corporate','公司行動'],['lending','出借事件']].map(([v,label])=>(
+                      <button key={v} onClick={()=>setEventForm({...eventForm,type:v,action:v==='corporate'?'split':v==='lending'?'lend':eventForm.action})}
+                        className={`py-2 rounded-lg text-sm font-bold ${eventForm.type===v?'bg-blue-600 text-white':'bg-slate-100 text-slate-500'}`}>{label}</button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="flex flex-col gap-1"><label className="text-xs font-semibold text-slate-500">成員</label>
+                      <select value={eventForm.memberId} onChange={e=>setEventForm({...eventForm,memberId:e.target.value})} className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg">
+                        <option value="" disabled>選擇成員</option>{members.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}
+                      </select></div>
+                    <Input label="日期" type="date" value={eventForm.date} onChange={e=>setEventForm({...eventForm,date:e.target.value})} />
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <Input label="代號" value={eventForm.symbol} onChange={e=>setEventForm({...eventForm,symbol:e.target.value})} placeholder="例如 0056" />
+                    <Input label="帳戶（留空=全部帳戶）" value={eventForm.account} onChange={e=>setEventForm({...eventForm,account:e.target.value})} list="account-options" />
+                  </div>
+                  {eventForm.type==='dividend' && (
+                    <div className="grid grid-cols-3 gap-3">
+                      <Input label="股利金額" type="number" min="0" step="any" inputMode="decimal" value={eventForm.amount} onChange={e=>setEventForm({...eventForm,amount:e.target.value})} />
+                      <Input label="稅（含補充保費）" type="number" min="0" step="any" inputMode="decimal" value={eventForm.tax} onChange={e=>setEventForm({...eventForm,tax:e.target.value})} />
+                      <Input label="手續費" type="number" min="0" step="any" inputMode="decimal" value={eventForm.fee} onChange={e=>setEventForm({...eventForm,fee:e.target.value})} />
+                    </div>
+                  )}
+                  {eventForm.type==='corporate' && (
+                    <div className="space-y-3">
+                      <select value={eventForm.action} onChange={e=>setEventForm({...eventForm,action:e.target.value})} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg">
+                        <option value="split">分割</option><option value="stockDividend">配股</option><option value="capitalReduction">減資</option>
+                      </select>
+                      <div className="grid grid-cols-2 gap-3">
+                        <Input label="比例（新股數÷舊股數）" type="number" min="0" step="any" inputMode="decimal" value={eventForm.ratio} onChange={e=>setEventForm({...eventForm,ratio:e.target.value})} placeholder="分割22填22，配股10%填1.1" />
+                        <Input label="減資退現金（總額）" type="number" min="0" step="any" inputMode="decimal" value={eventForm.cashReturned} onChange={e=>setEventForm({...eventForm,cashReturned:e.target.value})} />
+                      </div>
+                      <p className="text-xs text-slate-400">生效日起調整股數與均價（總成本不變，減資退現金先沖成本）。歷史趨勢用 Yahoo 調整收盤價，兩者口徑可能重複調整，趨勢僅供參考。</p>
+                    </div>
+                  )}
+                  {eventForm.type==='lending' && (
+                    <div className="space-y-3">
+                      <select value={eventForm.action} onChange={e=>setEventForm({...eventForm,action:e.target.value})} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg">
+                        <option value="lend">出借</option><option value="return">還券</option><option value="income">借券收入</option>
+                      </select>
+                      <div className="grid grid-cols-2 gap-3">
+                        <Input label="股數" type="number" min="0" step="any" inputMode="decimal" value={eventForm.shares} onChange={e=>setEventForm({...eventForm,shares:e.target.value})} />
+                        <Input label="借券收入金額" type="number" min="0" step="any" inputMode="decimal" value={eventForm.amount} onChange={e=>setEventForm({...eventForm,amount:e.target.value})} />
+                      </div>
+                      <p className="text-xs text-slate-400">與買進交易上的「出借股數」欄位擇一使用，避免重複計算；還券後記得補成本未知部位的均價。</p>
+                    </div>
+                  )}
+                  <Input label="備註" value={eventForm.note} onChange={e=>setEventForm({...eventForm,note:e.target.value})} />
+                  <Button onClick={handleSaveEvent} className="w-full"><Save size={18}/> {editingEvent?'儲存修改':'確認新增'}</Button>
+                  {editingEvent && <Button variant="danger" className="w-full" onClick={async()=>{
+                      await updateDoc(doc(db,'artifacts',appId,'users',user.uid,'events',editingEvent.id),{deletedAt:new Date().toISOString()});
+                      await logAudit('刪除事件',editingEvent.id); setIsEventOpen(false); setEditingEvent(null);
+                  }}>刪除此事件</Button>}
+                 </div>
+              </Modal>
+
+              <Modal isOpen={isBatchOpen} onClose={() => setIsBatchOpen(false)} title="批次輸入交易" className="max-w-2xl">
+                 <div className="space-y-3">
+                  <p className="text-xs text-slate-400">多列手填，儲存前整批驗證；手續費留空依帳戶折扣估算，賣出稅自動估算。</p>
+                  {batchRows.map((row,i)=>(
+                    <div key={i} className="border border-slate-200 rounded-xl p-3 grid grid-cols-2 sm:grid-cols-4 gap-2 text-sm">
+                      <select value={row.memberId} onChange={e=>setBatchRows(batchRows.map((r,j)=>j===i?{...r,memberId:e.target.value}:r))} className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg">
+                        <option value="">成員</option>{members.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}
+                      </select>
+                      <select value={row.type} onChange={e=>setBatchRows(batchRows.map((r,j)=>j===i?{...r,type:e.target.value}:r))} className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg">
+                        <option value="buy">買進</option><option value="sell">賣出</option>
+                      </select>
+                      <input type="date" value={row.date} onChange={e=>setBatchRows(batchRows.map((r,j)=>j===i?{...r,date:e.target.value}:r))} className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"/>
+                      <input value={row.symbol} onChange={e=>setBatchRows(batchRows.map((r,j)=>j===i?{...r,symbol:e.target.value}:r))} placeholder="代號" className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"/>
+                      <input type="number" value={row.shares} onChange={e=>setBatchRows(batchRows.map((r,j)=>j===i?{...r,shares:e.target.value}:r))} placeholder="股數" className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"/>
+                      <input type="number" value={row.price} onChange={e=>setBatchRows(batchRows.map((r,j)=>j===i?{...r,price:e.target.value}:r))} placeholder="單價" className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"/>
+                      <input type="number" value={row.fee} onChange={e=>setBatchRows(batchRows.map((r,j)=>j===i?{...r,fee:e.target.value}:r))} placeholder="手續費(可空)" className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"/>
+                      <input value={row.account} onChange={e=>setBatchRows(batchRows.map((r,j)=>j===i?{...r,account:e.target.value}:r))} placeholder="帳戶" list="account-options" className="px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg"/>
+                    </div>
+                  ))}
+                  <div className="flex gap-2">
+                    <Button variant="secondary" className="flex-1 text-sm" onClick={()=>setBatchRows([...batchRows,{memberId:batchRows[0]?.memberId||members[0]?.id||'',type:'buy',date:getLocalYMD(),symbol:'',shares:'',price:'',fee:'',account:batchRows[0]?.account||'',category:'',note:''}])}>加一列</Button>
+                    <Button className="flex-1 text-sm" onClick={handleBatchSave}>驗證並儲存全部</Button>
+                  </div>
                  </div>
               </Modal>
 
