@@ -192,7 +192,7 @@
                                 {type === 'confirm' && (
                                     <Button variant="ghost" onClick={onClose}>取消</Button>
                                 )}
-                                <Button variant={type === 'confirm' ? 'danger' : 'primary'} onClick={() => { if(onConfirm) onConfirm(); onClose(); }}>
+                                <Button variant={type === 'confirm' ? 'danger' : 'primary'} onClick={() => { const keepOpen = onConfirm ? onConfirm() : false; if (keepOpen !== 'keep-open') onClose(); }}>
                                     確定
                                 </Button>
                             </div>
@@ -1695,6 +1695,7 @@
           const handleClearData = () => {
              showConfirm("⚠️ 危險操作警告！\n此操作將永久刪除所有成員、交易與歷史股價，且無法復原！\n請先匯出備份。確定要繼續嗎？", () => {
                  showConfirm("再次確認：您真的要清空嗎？", executeClearData, "最終確認");
+                 return 'keep-open';
              }, "危險操作");
           };
 
