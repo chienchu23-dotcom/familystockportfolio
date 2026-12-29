@@ -774,6 +774,15 @@
             const pad = Math.max((max-min)*0.5, Math.abs(max)*0.02, 1);
             return [Math.max(0, Math.floor(min-pad)), Math.ceil(max+pad)];
         };
+        const AUTO_PRICE_UPDATE_INTERVAL_MS = 5 * 60 * 1000;
+        const shouldAutoUpdatePrices = ({ user, membersLoaded, holdingsLoaded, settingsLoaded, hasHoldings, enabled, alreadyAttempted, lastAttemptAt, now }) => {
+            if (!user || !membersLoaded || !holdingsLoaded || !settingsLoaded || !hasHoldings) return false;
+            if (enabled === false || alreadyAttempted) return false;
+            const last = Number(lastAttemptAt) || 0;
+            const current = Number(now) || Date.now();
+            return !(last > 0 && current - last < AUTO_PRICE_UPDATE_INTERVAL_MS);
+        };
+
         // __TESTABLE_END__
 
         const COLORS = ['#3B82F6', '#10B981', '#F59E0B', '#EF4444', '#8B5CF6', '#EC4899', '#6366F1'];
@@ -1236,6 +1245,9 @@
           const [snapshots, setSnapshots] = useState([]);
           const [auditLogs, setAuditLogs] = useState([]);
           const [appSettings, setAppSettings] = useState({});
+          const [membersLoaded, setMembersLoaded] = useState(false);
+          const [holdingsLoaded, setHoldingsLoaded] = useState(false);
+          const [appSettingsLoaded, setAppSettingsLoaded] = useState(false);
           const [hideAmounts, setHideAmounts] = useState(false);
           const [darkMode, setDarkMode] = useState(false);
           const [fontScale, setFontScale] = useState(100);
@@ -1253,6 +1265,9 @@
           const [accountRename, setAccountRename] = useState({ from:'', to:'' });
           const [feeDiscountDraft, setFeeDiscountDraft] = useState({});
           const exportedThisSessionRef = useRef(false);
+          const autoPriceUpdateAttemptedRef = useRef(false);
+          const autoPriceUpdateUserRef = useRef(null);
+          const updatingPricesRef = useRef(false);
           const forceSaveRef = useRef(false);
           
           const pendingActionRef = useRef(null);
@@ -1386,8 +1401,16 @@
           }, []);
 
           useEffect(() => {
-            if (!user) return;
+            if (!user) {
+              setMembersLoaded(false);
+              setHoldingsLoaded(false);
+              setAppSettingsLoaded(false);
+              return;
+            }
             const userId = user.uid;
+            setMembersLoaded(false);
+            setHoldingsLoaded(false);
+            setAppSettingsLoaded(false);
 
             const checkSecurity = async () => {
               try {
@@ -1418,6 +1441,7 @@
 
             const unsubAppSettings = onSnapshot(doc(db,'artifacts',appId,'users',userId,'settings','appSettings'), (snap)=>{
               setAppSettings(snap.exists() ? snap.data() : {});
+              setAppSettingsLoaded(true);
             }, (e)=>console.error('appSettings',e));
             const subCollection = (name, setter) => onSnapshot(collection(db,'artifacts',appId,'users',userId,name),
               (snap)=>setter(snap.docs.map(d=>({id:d.id,...d.data()}))), (e)=>console.error(name,e));
@@ -1433,12 +1457,14 @@
             const membersRef = collection(db, 'artifacts', appId, 'users', userId, 'members');
             const unsubMembers = onSnapshot(membersRef, (snapshot) => {
               setMembers(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+              setMembersLoaded(true);
             }, onDataError('members'));
 
             const holdingsRef = collection(db, 'artifacts', appId, 'users', userId, 'holdings');
             const unsubHoldings = onSnapshot(holdingsRef, (snapshot) => {
               const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
               setAllHoldings(data);
+              setHoldingsLoaded(true);
               setLoading(false);
                 
               const years = new Set(data.map(h => String(h.date || '').slice(0,4)).filter(y => /^\d{4}$/.test(y)));
@@ -1996,21 +2022,19 @@
               }
           };
 
-          const handleUpdatePrices = async (onlySymbols) => {
-            if (!user || allHoldings.length === 0) return;
-            if (hasPin && !isAuthenticated) {
-               pendingActionRef.current = () => handleUpdatePrices(onlySymbols);
-               setShowUnlockModal(true);
-               return;
-            }
+          const handleUpdatePrices = async (onlySymbols, options = {}) => {
+            if (!user || allHoldings.length === 0 || updatingPricesRef.current) return;
+            // 股價更新只寫入市場價格、歷史曲線與快照，不受編輯 PIN 鎖定限制。
+            updatingPricesRef.current = true;
             setUpdatingPrices(true);
-            setPriceUpdateMsg("正在更新即時股價與歷史曲線...");
+            setPriceUpdateMsg(options.auto ? "股價更新中…" : "正在更新即時股價與歷史曲線...");
             try {
                 const activeSymbols = [...new Set(aggregatedHoldings.filter(h => h.shares > 0).map(h => h.symbol))].filter(sym => !Array.isArray(onlySymbols) || onlySymbols.includes(sym));
                 if (activeSymbols.length === 0) {
                     setPriceUpdateMsg("目前無持有中的股票需更新");
                     return;
                 }
+                try { localStorage.setItem(`familyAssetLastPriceUpdateAttemptAt:${user.uid}`, String(Date.now())); } catch(e) {}
                 const operations = [];
                 const now = Math.floor(Date.now() / 1000);
                 const todayStr = getLocalYMD();
@@ -2088,16 +2112,41 @@
                         : `更新完成：成功同步 ${updatedSymbols.size} 檔現價與歷史曲線`);
                     setLastUpdateTime(new Date());
                 } else {
-                    setPriceUpdateMsg("更新失敗：所有標的都查不到現價，已保留原資料");
+                    setPriceUpdateMsg("更新失敗：所有標的都查不到現價，已保留原資料，可點右上角更新按鈕手動重試");
                 }
             } catch (e) {
                 console.error("Update error", e);
-                setPriceUpdateMsg("更新過程發生錯誤，已保留原資料");
+                setPriceUpdateMsg("更新過程發生錯誤，已保留原資料，可點右上角更新按鈕手動重試");
             } finally {
+                updatingPricesRef.current = false;
                 setUpdatingPrices(false);
                 setTimeout(() => setPriceUpdateMsg(""), 8000);
             }
           };
+
+          useEffect(() => {
+              if (!user) return;
+              if (autoPriceUpdateUserRef.current !== user.uid) {
+                  autoPriceUpdateUserRef.current = user.uid;
+                  autoPriceUpdateAttemptedRef.current = false;
+              }
+              let lastAttemptAt = 0;
+              try { lastAttemptAt = Number(localStorage.getItem(`familyAssetLastPriceUpdateAttemptAt:${user.uid}`)) || 0; } catch(e) {}
+              const shouldRun = shouldAutoUpdatePrices({
+                  user,
+                  membersLoaded,
+                  holdingsLoaded,
+                  settingsLoaded: appSettingsLoaded,
+                  hasHoldings: aggregatedHoldings.some(h => h.shares > 0),
+                  enabled: appSettings.autoUpdatePricesOnOpen,
+                  alreadyAttempted: autoPriceUpdateAttemptedRef.current,
+                  lastAttemptAt,
+                  now: Date.now()
+              });
+              if (!shouldRun) return;
+              autoPriceUpdateAttemptedRef.current = true;
+              handleUpdatePrices(undefined, { auto: true });
+          }, [user, membersLoaded, holdingsLoaded, appSettingsLoaded, aggregatedHoldings, appSettings.autoUpdatePricesOnOpen]);
 
           const handleAddMember = async () => {
             const memberName = newMemberName.trim();
@@ -2743,13 +2792,14 @@
                         </div>
 
                         {lastUpdateTime && (
-                            <div className="hidden sm:flex flex-col items-end justify-center mr-2 border-r border-slate-200 pr-3 h-8">
-                                <span className="text-[10px] text-slate-400 font-medium">最後更新</span>
+                            <div className="flex flex-col items-end justify-center mr-1 sm:mr-2 border-r border-slate-200 pr-2 sm:pr-3 h-8">
+                                <span className="hidden sm:block text-[10px] text-slate-400 font-medium">最後更新</span>
                                 <span className="text-xs font-bold text-slate-600 font-mono tracking-tight">{lastUpdateTime.toLocaleTimeString('zh-TW', { hour12: false })}</span>
                             </div>
                         )}
+                        {updatingPrices && <span className="hidden sm:inline text-xs text-blue-600 whitespace-nowrap">股價更新中…</span>}
                         <button 
-                            onClick={() => handleAuthRequired(handleUpdatePrices)} 
+                            onClick={() => handleUpdatePrices()} 
                             disabled={updatingPrices}
                             className={`p-2 rounded-full transition-colors ${updatingPrices ? 'bg-blue-50 text-blue-600' : 'text-slate-500 hover:bg-slate-100'}`}
                             title="更新股價"
@@ -2792,7 +2842,7 @@
                 {failedSymbols.length > 0 && (
                   <div className="bg-amber-50 border border-amber-200 text-amber-800 text-sm rounded-xl px-4 py-3 flex flex-wrap justify-between items-center gap-2">
                     <span>股價更新失敗：{failedSymbols.join('、')}</span>
-                    <button className="font-bold underline" onClick={() => handleAuthRequired(() => handleUpdatePrices(failedSymbols))}>只重試失敗標的</button>
+                    <button className="font-bold underline" onClick={() => handleUpdatePrices(failedSymbols)}>只重試失敗標的</button>
                   </div>
                 )}
                 {manualStale.length > 0 && (
@@ -3572,6 +3622,14 @@
                           <Button variant="secondary" className="text-sm" onClick={()=>setHideAmounts(v=>!v)}>{hideAmounts?'顯示金額':'隱藏金額'}</Button>
                        </div>
                        <p className="text-xs text-slate-400">隱藏金額只是畫面遮蔽、非加密；PIN 只鎖編輯，資產仍可查看。真正防線是 Google 登入與 Firestore 安全規則。</p>
+                       <label className="flex items-center justify-between gap-3 border border-slate-200 rounded-xl p-3 text-sm cursor-pointer">
+                          <span>
+                            <span className="font-medium block">開啟時自動更新股價</span>
+                            <span className="text-xs text-slate-400">登入且資料載入後自動更新一次；5 分鐘內已更新過會跳過，手動更新不受限制。</span>
+                          </span>
+                          <input type="checkbox" className="w-5 h-5 flex-shrink-0" checked={appSettings.autoUpdatePricesOnOpen !== false}
+                            onChange={e=>handleAuthRequired(()=>saveAppSettings({autoUpdatePricesOnOpen:e.target.checked}))} />
+                       </label>
                        <div className="border border-slate-200 rounded-xl p-3 space-y-2">
                           <p className="font-medium text-sm">六千萬路徑設定</p>
                           {(() => { const g = goalDraft || { ...DEFAULT_GOAL_SETTINGS, ...(appSettings.goal||{}) }; return (
