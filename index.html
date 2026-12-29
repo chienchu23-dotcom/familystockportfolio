@@ -783,6 +783,77 @@
             return !(last > 0 && current - last < AUTO_PRICE_UPDATE_INTERVAL_MS);
         };
 
+
+        // ===== v4.3 股價更新加速：純邏輯（可測試）=====
+        const PROXY_TIMEOUT_MS = 5000;
+        const MIS_BATCH_SIZE = 40;
+        const KNOWN_EMERGING_SYMBOLS = new Set(['7932']); // 興櫃：證交所 MIS / Yahoo 查不到，自動更新跳過補查（手動仍重試）
+        const SYMBOL_FAIL_SKIP_THRESHOLD = 3;
+        // 兩個 proxy 競速：誰先成功用誰，逾時（預設 5 秒）中止；全部失敗回傳 null。
+        const fetchJsonViaProxies = async (targetUrl, fetchImpl, timeoutMs = PROXY_TIMEOUT_MS) => {
+            const doFetch = fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
+            if (!doFetch) return null;
+            const cacheBustedUrl = targetUrl + (targetUrl.includes('?') ? '&' : '?') + 'nocache=' + Date.now();
+            const encodedUrl = encodeURIComponent(cacheBustedUrl);
+            const attempts = [
+                { url: `https://api.allorigins.win/get?url=${encodedUrl}&t=${Date.now()}`,
+                  unwrap: async (res) => { const d = await res.json(); if (!d || !d.contents) throw new Error('proxy empty'); return JSON.parse(d.contents); } },
+                { url: `https://corsproxy.io/?${encodedUrl}`,
+                  unwrap: async (res) => res.json() },
+            ];
+            const controllers = attempts.map(() => (typeof AbortController !== 'undefined' ? new AbortController() : null));
+            const timer = setTimeout(() => controllers.forEach(c => { try { if (c) c.abort(); } catch (e) {} }), timeoutMs);
+            try {
+                const result = await Promise.any(attempts.map(async (attempt, i) => {
+                    const res = await doFetch(attempt.url, controllers[i] ? { signal: controllers[i].signal } : undefined);
+                    if (!res || !res.ok) throw new Error('proxy http');
+                    const data = await attempt.unwrap(res);
+                    if (!data || typeof data !== 'object') throw new Error('proxy empty');
+                    return data;
+                }));
+                controllers.forEach(c => { try { if (c) c.abort(); } catch (e) {} });
+                return result;
+            } catch (e) {
+                return null;
+            } finally {
+                clearTimeout(timer);
+            }
+        };
+        const chunkList = (list, size) => {
+            const out = [];
+            for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
+            return out;
+        };
+        // 已知上市/上櫃只查一邊，未知才兩邊都查，縮短 ex_ch。
+        const buildMisQuery = (symbols, exchangeMap = {}) => (symbols || []).map(sym => {
+            const ex = exchangeMap[sym];
+            if (ex === 'tse' || ex === 'otc') return `${ex}_${sym}.tw`;
+            return `tse_${sym}.tw|otc_${sym}.tw`;
+        }).join('|');
+        const yahooSuffixesForExchange = (exchange) => {
+            if (exchange === 'tse') return ['.TW'];
+            if (exchange === 'otc') return ['.TWO'];
+            return ['.TW', '.TWO'];
+        };
+        // 歷史曲線：開啟自動更新只抓現價不回補；手動更新才回補，且一天最多一次。
+        const shouldBackfillHistory = ({ auto, lastBackfillYmd, todayYmd }) => !auto && lastBackfillYmd !== todayYmd;
+        // 興櫃或連續失敗達門檻：自動更新跳過 Yahoo 補查（保留手動市價）；手動更新仍重試，避免暫時失敗被永久跳過。
+        const shouldSkipYahooFallback = ({ symbol, failCounts, manual }) => {
+            if (manual) return false;
+            if (KNOWN_EMERGING_SYMBOLS.has(symbol)) return true;
+            return ((failCounts && failCounts[symbol]) || 0) >= SYMBOL_FAIL_SKIP_THRESHOLD;
+        };
+        const recordSymbolOutcome = (meta, symbol, { ok, exchange }) => {
+            const next = { exchange: { ...((meta && meta.exchange) || {}) }, failCounts: { ...((meta && meta.failCounts) || {}) } };
+            if (ok) {
+                if (exchange === 'tse' || exchange === 'otc') next.exchange[symbol] = exchange;
+                delete next.failCounts[symbol];
+            } else {
+                next.failCounts[symbol] = (next.failCounts[symbol] || 0) + 1;
+            }
+            return next;
+        };
+
         // __TESTABLE_END__
 
         const COLORS = ['#3B82F6', '#10B981', '#F59E0B', '#EF4444', '#8B5CF6', '#EC4899', '#6366F1'];
@@ -845,23 +916,7 @@
             return v.toLocaleString();
         };
 
-        const fetchWithDualProxy = async (targetUrl) => {
-            const cacheBustedUrl = targetUrl + (targetUrl.includes('?') ? '&' : '?') + 'nocache=' + Date.now();
-            const encodedUrl = encodeURIComponent(cacheBustedUrl);
-            const timestamp = Date.now();
-            try {
-              const response1 = await fetch(`https://api.allorigins.win/get?url=${encodedUrl}&t=${timestamp}`);
-              if (response1.ok) {
-                const data = await response1.json();
-                if (data.contents) return JSON.parse(data.contents);
-              }
-            } catch (e) {}
-            try {
-               const response2 = await fetch(`https://corsproxy.io/?${encodedUrl}`);
-               if (response2.ok) return await response2.json();
-            } catch (e) { return null; }
-            return null;
-        };
+        const fetchWithDualProxy = async (targetUrl) => fetchJsonViaProxies(targetUrl);
 
         const parseTwsePrice = (result) => {
              let price = parseFloat(result.z);
@@ -882,77 +937,75 @@
              return { price, change: isIndicative ? 0 : change, changePercent: isIndicative ? 0 : changePercent, yesterday, isIndicative };
         };
 
-        const fetchStockData = async (code, type) => {
+        const fetchStockData = async (code, type, options = {}) => {
             if (!code) return null;
-            const uCode = code.trim().toUpperCase(); 
-            const query = `tse_${uCode}.tw|otc_${uCode}.tw`;
-            const twseUrl = `https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=${query}&json=1&delay=0`;
-            
-            try {
-                const data = await fetchWithDualProxy(twseUrl);
-                const result = data?.msgArray?.find(item => item.c === uCode);
-                
-                if (result) {
-                  const parsed = parseTwsePrice(result);
-                  return {
-                    price: parsed.price,
-                    change: parsed.change,
-                    changePercent: parsed.changePercent,
-                    name: result.n,
-                    source: parsed.isIndicative ? 'TWSE參考價' : 'TWSE',
-                    isIndicative: parsed.isIndicative
-                  };
-                }
-            } catch (e) {}
-
-            for (const suffix of ['.TW', '.TWO']) {
-               const yahooSymbol = `${uCode}${suffix}`;
-               const yahooUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${yahooSymbol}?interval=1d`;
-               try {
-                  const data = await fetchWithDualProxy(yahooUrl);
-                  const meta = data?.chart?.result?.[0]?.meta;
-                  const price = Number(meta?.regularMarketPrice);
-                  const prev = Number(meta?.chartPreviousClose);
-                  if (Number.isFinite(price) && price > 0) {
-                     return {
-                       price,
-                       change: Number.isFinite(prev) && prev > 0 ? price - prev : 0,
-                       changePercent: Number.isFinite(prev) && prev > 0 ? ((price - prev) / prev) * 100 : 0,
-                       name: uCode,
-                       source: 'Yahoo'
-                     };
-                  }
-               } catch (e) {}
+            const uCode = code.trim().toUpperCase();
+            if (!options.skipTwse) {
+                const query = buildMisQuery([uCode], options.exchange ? { [uCode]: options.exchange } : {});
+                const twseUrl = `https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=${query}&json=1&delay=0`;
+                try {
+                    const data = await fetchWithDualProxy(twseUrl);
+                    const result = data?.msgArray?.find(item => item.c === uCode);
+                    if (result) {
+                      const parsed = parseTwsePrice(result);
+                      if (Number.isFinite(parsed.price) && parsed.price > 0) {
+                        return {
+                          price: parsed.price,
+                          change: parsed.change,
+                          changePercent: parsed.changePercent,
+                          name: result.n,
+                          source: parsed.isIndicative ? 'TWSE參考價' : 'TWSE',
+                          isIndicative: parsed.isIndicative,
+                          exchange: (result.ex === 'tse' || result.ex === 'otc') ? result.ex : options.exchange
+                        };
+                      }
+                    }
+                } catch (e) {}
             }
-            return null; 
+            // Yahoo 補查：已知上市/上櫃只查對應後綴；未知時 .TW / .TWO 平行競速。
+            const suffixes = yahooSuffixesForExchange(options.exchange);
+            try {
+                return await Promise.any(suffixes.map(async (suffix) => {
+                    const yahooUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${uCode}${suffix}?interval=1d`;
+                    const data = await fetchWithDualProxy(yahooUrl);
+                    const meta = data?.chart?.result?.[0]?.meta;
+                    const price = Number(meta?.regularMarketPrice);
+                    const prev = Number(meta?.chartPreviousClose);
+                    if (!Number.isFinite(price) || price <= 0) throw new Error('yahoo empty');
+                    return {
+                      price,
+                      change: Number.isFinite(prev) && prev > 0 ? price - prev : 0,
+                      changePercent: Number.isFinite(prev) && prev > 0 ? ((price - prev) / prev) * 100 : 0,
+                      name: uCode,
+                      source: 'Yahoo',
+                      exchange: suffix === '.TW' ? 'tse' : 'otc'
+                    };
+                }));
+            } catch (e) { return null; }
         };
 
-        const fetchHistoryForSymbol = async (symbol, range = '1mo') => {
-            const uCode = symbol.trim().toUpperCase(); 
-            let url = `https://query1.finance.yahoo.com/v8/finance/chart/${uCode}.TW?range=${range}&interval=1d`;
-            let data = await fetchWithDualProxy(url);
-            
-            if (!data?.chart?.result) {
-                url = `https://query1.finance.yahoo.com/v8/finance/chart/${uCode}.TWO?range=${range}&interval=1d`;
-                data = await fetchWithDualProxy(url);
-            }
-            
-            if (data?.chart?.result?.[0]) {
-                const result = data.chart.result[0];
-                const timestamps = result.timestamp || [];
-                const closes = result.indicators?.adjclose?.[0]?.adjclose || result.indicators?.quote?.[0]?.close || [];
-                const historyMap = {};
-                
-                timestamps.forEach((ts, idx) => {
-                    if (closes[idx] !== null && closes[idx] !== undefined) {
-                        const date = new Date(ts * 1000);
-                        const dateStr = getLocalYMD(date);
-                        historyMap[dateStr] = closes[idx];
-                    }
-                });
-                return historyMap;
-            }
-            return null;
+        const fetchHistoryForSymbol = async (symbol, range = '1mo', exchange) => {
+            const uCode = symbol.trim().toUpperCase();
+            const suffixes = yahooSuffixesForExchange(exchange);
+            let data = null;
+            try {
+                data = await Promise.any(suffixes.map(async (suffix) => {
+                    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${uCode}${suffix}?range=${range}&interval=1d`;
+                    const d = await fetchWithDualProxy(url);
+                    if (!d?.chart?.result?.[0]) throw new Error('yahoo history empty');
+                    return d;
+                }));
+            } catch (e) { return null; }
+            const result = data.chart.result[0];
+            const timestamps = result.timestamp || [];
+            const closes = result.indicators?.adjclose?.[0]?.adjclose || result.indicators?.quote?.[0]?.close || [];
+            const historyMap = {};
+            timestamps.forEach((ts, idx) => {
+                if (closes[idx] !== null && closes[idx] !== undefined) {
+                    historyMap[getLocalYMD(new Date(ts * 1000))] = closes[idx];
+                }
+            });
+            return Object.keys(historyMap).length ? historyMap : null;
         };
 
         const MemberDetailModal = ({ isOpen, onClose, member, allHoldings, year, historicalPrices }) => {
@@ -1273,6 +1326,7 @@
           const pendingActionRef = useRef(null);
           const pendingImportRef = useRef(null);
           const historyAttemptedRef = useRef(new Set());
+          const historyBackfillRef = useRef(false);
           const hashPin = async (pin, uid) => {
               if (!window.crypto?.subtle) throw new Error('此瀏覽器環境不支援安全雜湊');
               const bytes = new TextEncoder().encode(`family-asset-pin:${uid}:${pin}`);
@@ -1504,19 +1558,21 @@
               let isMounted = true;
               const loadHistory = async () => {
                   setIsFetchingHistory(true);
-                  for (const sym of symbolsToFetch) {
-                      historyAttemptedRef.current.add(sym);
-                      try {
-                          const historyMap = await fetchHistoryForSymbol(sym, '1y'); 
-                          if (isMounted && historyMap) {
-                              const historyDocRef = doc(db, 'artifacts', appId, 'users', userId, 'priceHistory', sym);
-                              await setDoc(historyDocRef, {
-                                  history: historyMap,
-                                  lastUpdated: Math.floor(Date.now() / 1000)
-                              }, { merge: true });
-                          }
-                      } catch (e) { console.error("Failed to fetch history for " + sym, e); }
-                      await new Promise(r => setTimeout(r, 800));
+                  // v4.3：平行抓取（每批 5 檔），不再逐檔等待。
+                  for (const chunk of chunkList(symbolsToFetch, 5)) {
+                      await Promise.all(chunk.map(async (sym) => {
+                          historyAttemptedRef.current.add(sym);
+                          try {
+                              const historyMap = await fetchHistoryForSymbol(sym, '1y');
+                              if (isMounted && historyMap) {
+                                  const historyDocRef = doc(db, 'artifacts', appId, 'users', userId, 'priceHistory', sym);
+                                  await setDoc(historyDocRef, {
+                                      history: historyMap,
+                                      lastUpdated: Math.floor(Date.now() / 1000)
+                                  }, { merge: true });
+                              }
+                          } catch (e) { console.error("Failed to fetch history for " + sym, e); }
+                      }));
                   }
                   if (isMounted) setIsFetchingHistory(false);
               };
@@ -2027,14 +2083,25 @@
             // 股價更新只寫入市場價格、歷史曲線與快照，不受編輯 PIN 鎖定限制。
             updatingPricesRef.current = true;
             setUpdatingPrices(true);
-            setPriceUpdateMsg(options.auto ? "股價更新中…" : "正在更新即時股價與歷史曲線...");
+            setPriceUpdateMsg(options.auto ? "股價更新中…" : "正在更新即時股價...");
+            let msgClearTimer = null;
+            const scheduleMsgClear = () => {
+                if (msgClearTimer) clearTimeout(msgClearTimer);
+                msgClearTimer = setTimeout(() => setPriceUpdateMsg(""), 8000);
+            };
             try {
                 const activeSymbols = [...new Set(aggregatedHoldings.filter(h => h.shares > 0).map(h => h.symbol))].filter(sym => !Array.isArray(onlySymbols) || onlySymbols.includes(sym));
                 if (activeSymbols.length === 0) {
                     setPriceUpdateMsg("目前無持有中的股票需更新");
+                    scheduleMsgClear();
                     return;
                 }
                 try { localStorage.setItem(`familyAssetLastPriceUpdateAttemptAt:${user.uid}`, String(Date.now())); } catch(e) {}
+                // v4.3：讀取每檔上市/上櫃與連續失敗次數（localStorage，依 uid）。
+                const metaKey = `familyAssetSymbolMeta:${user.uid}`;
+                let symbolMeta = { exchange: {}, failCounts: {} };
+                try { const raw = JSON.parse(localStorage.getItem(metaKey) || 'null'); if (raw) symbolMeta = { exchange: raw.exchange || {}, failCounts: raw.failCounts || {} }; } catch(e) {}
+                const manual = !options.auto;
                 const operations = [];
                 const now = Math.floor(Date.now() / 1000);
                 const todayStr = getLocalYMD();
@@ -2061,9 +2128,9 @@
                     return true;
                 };
 
-                for (let i = 0; i < activeSymbols.length; i += 20) {
-                    const chunk = activeSymbols.slice(i, i + 20);
-                    const query = chunk.map(sym => `tse_${sym}.tw|otc_${sym}.tw`).join('|');
+                // v4.3：MIS 批次平行抓取（每包最多 40 檔，35 檔通常一包完成），已知上市/上櫃只查一邊。
+                await Promise.all(chunkList(activeSymbols, MIS_BATCH_SIZE).map(async (chunk) => {
+                    const query = buildMisQuery(chunk, symbolMeta.exchange);
                     const twseUrl = `https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=${query}&json=1&delay=0`;
                     try {
                         const data = await fetchWithDualProxy(twseUrl);
@@ -2071,37 +2138,39 @@
                             if (!chunk.includes(result.c)) return;
                             const parsed = parseTwsePrice(result);
                             if (Number.isFinite(parsed.price) && parsed.price > 0) {
-                                stageStockUpdate(result.c, parsed.price, parsed.changePercent, parsed.isIndicative ? 'TWSE參考價' : 'TWSE');
+                                if (stageStockUpdate(result.c, parsed.price, parsed.changePercent, parsed.isIndicative ? 'TWSE參考價' : 'TWSE')) {
+                                    symbolMeta = recordSymbolOutcome(symbolMeta, result.c, { ok: true, exchange: result.ex });
+                                }
                             }
                         });
                     } catch (e) {}
-                    const missing = chunk.filter(sym => !updatedSymbols.has(sym));
-                    await Promise.all(missing.map(async (symbol) => {
-                        const stockData = await fetchStockData(symbol);
-                        if (stockData) stageStockUpdate(symbol, stockData.price, stockData.changePercent, stockData.source);
-                    }));
-                    await new Promise(r => setTimeout(r, 200));
-                }
+                }));
 
-                setPriceUpdateMsg("正在回補歷史波動曲線...");
-                for (let i = 0; i < activeSymbols.length; i += 5) {
-                    const chunk = activeSymbols.slice(i, i + 5);
-                    await Promise.all(chunk.map(async (symbol) => {
-                        const range = (!historicalPrices[symbol] || Object.keys(historicalPrices[symbol]).length < 10) ? '1y' : '1mo';
-                        const historyMap = await fetchHistoryForSymbol(symbol, range);
-                        if (!historyMap && !updatedDataMap[symbol]) return;
-                        const combinedHistory = { ...(historicalPrices[symbol] || {}), ...(historyMap || {}) };
-                        if (updatedDataMap[symbol]) combinedHistory[todayStr] = updatedDataMap[symbol];
-                        operations.push({
-                            type: 'set',
-                            ref: doc(db, 'artifacts', appId, 'users', user.uid, 'priceHistory', symbol),
-                            data: { history: combinedHistory, lastUpdated: now },
-                            options: { merge: true }
-                        });
-                    }));
-                    await new Promise(r => setTimeout(r, 150));
-                }
+                // 查不到的標的平行補查 Yahoo；興櫃/連續失敗者自動更新跳過（保留手動市價），手動更新仍重試。
+                const missing = activeSymbols.filter(sym => !updatedSymbols.has(sym));
+                const fallbackSymbols = missing.filter(sym => !shouldSkipYahooFallback({ symbol: sym, failCounts: symbolMeta.failCounts, manual }));
+                await Promise.all(fallbackSymbols.map(async (symbol) => {
+                    const stockData = await fetchStockData(symbol, "", { skipTwse: true, exchange: symbolMeta.exchange[symbol] });
+                    if (stockData && stageStockUpdate(symbol, stockData.price, stockData.changePercent, stockData.source)) {
+                        symbolMeta = recordSymbolOutcome(symbolMeta, symbol, { ok: true, exchange: stockData.exchange });
+                    } else {
+                        symbolMeta = recordSymbolOutcome(symbolMeta, symbol, { ok: false });
+                    }
+                }));
+                try { localStorage.setItem(metaKey, JSON.stringify(symbolMeta)); } catch(e) {}
 
+                // 今日價格併入既有歷史（不回補也保留今日點）。
+                Object.keys(updatedDataMap).forEach(symbol => {
+                    const combinedHistory = { ...(historicalPrices[symbol] || {}), [todayStr]: updatedDataMap[symbol] };
+                    operations.push({
+                        type: 'set',
+                        ref: doc(db, 'artifacts', appId, 'users', user.uid, 'priceHistory', symbol),
+                        data: { history: combinedHistory, lastUpdated: now },
+                        options: { merge: true }
+                    });
+                });
+
+                // v4.3：現價先 commit 顯示，不等歷史回補。
                 if (operations.length > 0) await commitBatchOperations(operations);
                 const failedSymbols = activeSymbols.filter(sym => !updatedSymbols.has(sym));
                 setFailedSymbols(failedSymbols);
@@ -2109,18 +2178,58 @@
                 if (updatedSymbols.size > 0) {
                     setPriceUpdateMsg(failedSymbols.length
                         ? `更新完成：${updatedSymbols.size} 檔成功，${failedSymbols.length} 檔查不到現價（${failedSymbols.join('、')}），已保留舊價或標示市價未知`
-                        : `更新完成：成功同步 ${updatedSymbols.size} 檔現價與歷史曲線`);
+                        : `更新完成：成功同步 ${updatedSymbols.size} 檔現價`);
                     setLastUpdateTime(new Date());
                 } else {
                     setPriceUpdateMsg("更新失敗：所有標的都查不到現價，已保留原資料，可點右上角更新按鈕手動重試");
                 }
+                scheduleMsgClear();
+
+                // v4.3：歷史曲線手動更新才回補、一天最多一次，放背景不擋畫面。
+                const backfillKey = `familyAssetHistoryBackfillYmd:${user.uid}`;
+                let lastBackfillYmd = null;
+                try { lastBackfillYmd = localStorage.getItem(backfillKey); } catch(e) {}
+                if (shouldBackfillHistory({ auto: !!options.auto, lastBackfillYmd, todayYmd: todayStr }) && !historyBackfillRef.current) {
+                    historyBackfillRef.current = true;
+                    const uid = user.uid;
+                    const exchangeSnapshot = { ...symbolMeta.exchange };
+                    const historySnapshot = historicalPrices;
+                    const priceSnapshot = { ...updatedDataMap };
+                    (async () => {
+                        try {
+                            let fetched = 0;
+                            const historyOps = [];
+                            for (const chunk of chunkList(activeSymbols, 7)) {
+                                await Promise.all(chunk.map(async (symbol) => {
+                                    if (shouldSkipYahooFallback({ symbol, failCounts: symbolMeta.failCounts, manual: false })) return;
+                                    const range = (!historySnapshot[symbol] || Object.keys(historySnapshot[symbol]).length < 10) ? '1y' : '1mo';
+                                    const historyMap = await fetchHistoryForSymbol(symbol, range, exchangeSnapshot[symbol]);
+                                    if (!historyMap && !priceSnapshot[symbol]) return;
+                                    if (historyMap) fetched++;
+                                    const combinedHistory = { ...(historySnapshot[symbol] || {}), ...(historyMap || {}) };
+                                    if (priceSnapshot[symbol]) combinedHistory[todayStr] = priceSnapshot[symbol];
+                                    historyOps.push({
+                                        type: 'set',
+                                        ref: doc(db, 'artifacts', appId, 'users', uid, 'priceHistory', symbol),
+                                        data: { history: combinedHistory, lastUpdated: Math.floor(Date.now() / 1000) },
+                                        options: { merge: true }
+                                    });
+                                }));
+                            }
+                            if (historyOps.length > 0) await commitBatchOperations(historyOps);
+                            // 至少抓到一檔才記為今日已回補，全部失敗時同日手動可再試。
+                            if (fetched > 0) { try { localStorage.setItem(backfillKey, todayStr); } catch(e) {} }
+                        } catch (e) { console.error('history backfill', e); }
+                        finally { historyBackfillRef.current = false; }
+                    })();
+                }
             } catch (e) {
                 console.error("Update error", e);
                 setPriceUpdateMsg("更新過程發生錯誤，已保留原資料，可點右上角更新按鈕手動重試");
+                scheduleMsgClear();
             } finally {
                 updatingPricesRef.current = false;
                 setUpdatingPrices(false);
-                setTimeout(() => setPriceUpdateMsg(""), 8000);
             }
           };
 
