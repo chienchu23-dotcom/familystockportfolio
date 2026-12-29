@@ -784,22 +784,39 @@
         };
 
 
-        // ===== v4.3 股價更新加速：純邏輯（可測試）=====
-        const PROXY_TIMEOUT_MS = 5000;
-        const MIS_BATCH_SIZE = 40;
+        // ===== v4.4 股價更新修復：純邏輯（可測試）=====
+        // 2026-12-29 實測：corsproxy.io 已回 401/403（需金鑰）、allorigins 常 >5 秒或回 500/520/522、
+        // 證交所 MIS 對 allorigins 回反爬蟲 HTML。corsproxy.site 實測可用（MIS 35 檔 1.8 秒、Yahoo 35/35）。
+        const PROXY_TIMEOUT_MS = 12000;
+        const MIS_BATCH_SIZE = 20;
         const KNOWN_EMERGING_SYMBOLS = new Set(['7932']); // 興櫃：證交所 MIS / Yahoo 查不到，自動更新跳過補查（手動仍重試）
         const SYMBOL_FAIL_SKIP_THRESHOLD = 3;
-        // 兩個 proxy 競速：誰先成功用誰，逾時（預設 5 秒）中止；全部失敗回傳 null。
-        const fetchJsonViaProxies = async (targetUrl, fetchImpl, timeoutMs = PROXY_TIMEOUT_MS) => {
+        // 資料有效性驗證：競速時無效回傳視為失敗、繼續等另一邊，不短路。
+        const isValidMisData = (data, symbols) => Array.isArray(data?.msgArray) &&
+            data.msgArray.some(item => item && item.c && (!symbols || symbols.includes(item.c)));
+        const isValidYahooData = (data) => {
+            const price = Number(data?.chart?.result?.[0]?.meta?.regularMarketPrice);
+            return Number.isFinite(price) && price > 0;
+        };
+        const parseFinMindLatest = (data) => {
+            const rows = Array.isArray(data?.data) ? data.data : [];
+            for (let i = rows.length - 1; i >= 0; i--) {
+                const close = Number(rows[i]?.close);
+                if (Number.isFinite(close) && close > 0) return { date: rows[i].date, close, spread: Number(rows[i].spread) || 0 };
+            }
+            return null;
+        };
+        // proxy 競速：corsproxy.site 為主、allorigins 備援；誰先回「有效資料」用誰，逾時中止；全部失敗回傳 null。
+        const fetchJsonViaProxies = async (targetUrl, fetchImpl, timeoutMs = PROXY_TIMEOUT_MS, validate) => {
             const doFetch = fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
             if (!doFetch) return null;
             const cacheBustedUrl = targetUrl + (targetUrl.includes('?') ? '&' : '?') + 'nocache=' + Date.now();
             const encodedUrl = encodeURIComponent(cacheBustedUrl);
             const attempts = [
+                { url: `https://corsproxy.site/?${encodedUrl}`,
+                  unwrap: async (res) => res.json() },
                 { url: `https://api.allorigins.win/get?url=${encodedUrl}&t=${Date.now()}`,
                   unwrap: async (res) => { const d = await res.json(); if (!d || !d.contents) throw new Error('proxy empty'); return JSON.parse(d.contents); } },
-                { url: `https://corsproxy.io/?${encodedUrl}`,
-                  unwrap: async (res) => res.json() },
             ];
             const controllers = attempts.map(() => (typeof AbortController !== 'undefined' ? new AbortController() : null));
             const timer = setTimeout(() => controllers.forEach(c => { try { if (c) c.abort(); } catch (e) {} }), timeoutMs);
@@ -809,6 +826,7 @@
                     if (!res || !res.ok) throw new Error('proxy http');
                     const data = await attempt.unwrap(res);
                     if (!data || typeof data !== 'object') throw new Error('proxy empty');
+                    if (validate && !validate(data)) throw new Error('proxy invalid data');
                     return data;
                 }));
                 controllers.forEach(c => { try { if (c) c.abort(); } catch (e) {} });
@@ -837,11 +855,11 @@
         };
         // 歷史曲線：開啟自動更新只抓現價不回補；手動更新才回補，且一天最多一次。
         const shouldBackfillHistory = ({ auto, lastBackfillYmd, todayYmd }) => !auto && lastBackfillYmd !== todayYmd;
-        // 興櫃或連續失敗達門檻：自動更新跳過 Yahoo 補查（保留手動市價）；手動更新仍重試，避免暫時失敗被永久跳過。
+        // v4.4：只有已知興櫃在自動更新跳過 Yahoo 補查；上市/上櫃不因連續失敗被跳過
+        //（v4.3 門檻跳過會把 proxy 全掛造成的失敗變成永久不查）。手動更新一律重試。
         const shouldSkipYahooFallback = ({ symbol, failCounts, manual }) => {
             if (manual) return false;
-            if (KNOWN_EMERGING_SYMBOLS.has(symbol)) return true;
-            return ((failCounts && failCounts[symbol]) || 0) >= SYMBOL_FAIL_SKIP_THRESHOLD;
+            return KNOWN_EMERGING_SYMBOLS.has(symbol);
         };
         const recordSymbolOutcome = (meta, symbol, { ok, exchange }) => {
             const next = { exchange: { ...((meta && meta.exchange) || {}) }, failCounts: { ...((meta && meta.failCounts) || {}) } };
@@ -916,7 +934,7 @@
             return v.toLocaleString();
         };
 
-        const fetchWithDualProxy = async (targetUrl) => fetchJsonViaProxies(targetUrl);
+        const fetchWithDualProxy = async (targetUrl, validate) => fetchJsonViaProxies(targetUrl, undefined, PROXY_TIMEOUT_MS, validate);
 
         const parseTwsePrice = (result) => {
              let price = parseFloat(result.z);
@@ -944,7 +962,7 @@
                 const query = buildMisQuery([uCode], options.exchange ? { [uCode]: options.exchange } : {});
                 const twseUrl = `https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=${query}&json=1&delay=0`;
                 try {
-                    const data = await fetchWithDualProxy(twseUrl);
+                    const data = await fetchWithDualProxy(twseUrl, d => isValidMisData(d, [uCode]));
                     const result = data?.msgArray?.find(item => item.c === uCode);
                     if (result) {
                       const parsed = parseTwsePrice(result);
@@ -967,7 +985,7 @@
             try {
                 return await Promise.any(suffixes.map(async (suffix) => {
                     const yahooUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${uCode}${suffix}?interval=1d`;
-                    const data = await fetchWithDualProxy(yahooUrl);
+                    const data = await fetchWithDualProxy(yahooUrl, isValidYahooData);
                     const meta = data?.chart?.result?.[0]?.meta;
                     const price = Number(meta?.regularMarketPrice);
                     const prev = Number(meta?.chartPreviousClose);
@@ -991,7 +1009,7 @@
             try {
                 data = await Promise.any(suffixes.map(async (suffix) => {
                     const url = `https://query1.finance.yahoo.com/v8/finance/chart/${uCode}${suffix}?range=${range}&interval=1d`;
-                    const d = await fetchWithDualProxy(url);
+                    const d = await fetchWithDualProxy(url, d2 => !!d2?.chart?.result?.[0]);
                     if (!d?.chart?.result?.[0]) throw new Error('yahoo history empty');
                     return d;
                 }));
@@ -1558,7 +1576,7 @@
               let isMounted = true;
               const loadHistory = async () => {
                   setIsFetchingHistory(true);
-                  // v4.3：平行抓取（每批 5 檔），不再逐檔等待。
+                  // v4.4：平行抓取（每批 5 檔），不再逐檔等待。
                   for (const chunk of chunkList(symbolsToFetch, 5)) {
                       await Promise.all(chunk.map(async (sym) => {
                           historyAttemptedRef.current.add(sym);
@@ -2097,7 +2115,7 @@
                     return;
                 }
                 try { localStorage.setItem(`familyAssetLastPriceUpdateAttemptAt:${user.uid}`, String(Date.now())); } catch(e) {}
-                // v4.3：讀取每檔上市/上櫃與連續失敗次數（localStorage，依 uid）。
+                // v4.4：讀取每檔上市/上櫃與連續失敗次數（localStorage，依 uid）。
                 const metaKey = `familyAssetSymbolMeta:${user.uid}`;
                 let symbolMeta = { exchange: {}, failCounts: {} };
                 try { const raw = JSON.parse(localStorage.getItem(metaKey) || 'null'); if (raw) symbolMeta = { exchange: raw.exchange || {}, failCounts: raw.failCounts || {} }; } catch(e) {}
@@ -2128,35 +2146,61 @@
                     return true;
                 };
 
-                // v4.3：MIS 批次平行抓取（每包最多 40 檔，35 檔通常一包完成），已知上市/上櫃只查一邊。
-                await Promise.all(chunkList(activeSymbols, MIS_BATCH_SIZE).map(async (chunk) => {
-                    const query = buildMisQuery(chunk, symbolMeta.exchange);
-                    const twseUrl = `https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=${query}&json=1&delay=0`;
-                    try {
-                        const data = await fetchWithDualProxy(twseUrl);
-                        (data?.msgArray || []).forEach(result => {
-                            if (!chunk.includes(result.c)) return;
-                            const parsed = parseTwsePrice(result);
-                            if (Number.isFinite(parsed.price) && parsed.price > 0) {
-                                if (stageStockUpdate(result.c, parsed.price, parsed.changePercent, parsed.isIndicative ? 'TWSE參考價' : 'TWSE')) {
-                                    symbolMeta = recordSymbolOutcome(symbolMeta, result.c, { ok: true, exchange: result.ex });
-                                }
+                // v4.4：多輪修復式更新。Round1 MIS 批次（已知上市/上櫃只查一邊）→
+                // Round2 缺漏標的 MIS 兩邊都查、小包重試（記憶記錯邊可自我修正）→
+                // Round3 逐檔 Yahoo 補查 → Round4 FinMind 日收盤備援（直連、CORS 可用）。
+                const updateStartedAt = Date.now();
+                const applyMisData = (chunk, data) => {
+                    (data?.msgArray || []).forEach(result => {
+                        if (!chunk.includes(result.c)) return;
+                        const parsed = parseTwsePrice(result);
+                        if (Number.isFinite(parsed.price) && parsed.price > 0) {
+                            if (stageStockUpdate(result.c, parsed.price, parsed.changePercent, parsed.isIndicative ? 'TWSE參考價' : 'TWSE')) {
+                                symbolMeta = recordSymbolOutcome(symbolMeta, result.c, { ok: true, exchange: result.ex });
                             }
-                        });
-                    } catch (e) {}
-                }));
-
-                // 查不到的標的平行補查 Yahoo；興櫃/連續失敗者自動更新跳過（保留手動市價），手動更新仍重試。
-                const missing = activeSymbols.filter(sym => !updatedSymbols.has(sym));
+                        }
+                    });
+                };
+                const fetchMisChunk = async (chunk, exchangeMap) => {
+                    const query = buildMisQuery(chunk, exchangeMap);
+                    const twseUrl = `https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=${query}&json=1&delay=0`;
+                    const data = await fetchWithDualProxy(twseUrl, d => isValidMisData(d, chunk));
+                    if (data) applyMisData(chunk, data);
+                };
+                await Promise.all(chunkList(activeSymbols, MIS_BATCH_SIZE).map(chunk => fetchMisChunk(chunk, symbolMeta.exchange)));
+                let missing = activeSymbols.filter(sym => !updatedSymbols.has(sym));
+                if (missing.length > 0) {
+                    await Promise.all(chunkList(missing, 10).map(chunk => fetchMisChunk(chunk, {})));
+                    missing = activeSymbols.filter(sym => !updatedSymbols.has(sym));
+                }
                 const fallbackSymbols = missing.filter(sym => !shouldSkipYahooFallback({ symbol: sym, failCounts: symbolMeta.failCounts, manual }));
-                await Promise.all(fallbackSymbols.map(async (symbol) => {
-                    const stockData = await fetchStockData(symbol, "", { skipTwse: true, exchange: symbolMeta.exchange[symbol] });
-                    if (stockData && stageStockUpdate(symbol, stockData.price, stockData.changePercent, stockData.source)) {
-                        symbolMeta = recordSymbolOutcome(symbolMeta, symbol, { ok: true, exchange: stockData.exchange });
-                    } else {
-                        symbolMeta = recordSymbolOutcome(symbolMeta, symbol, { ok: false });
-                    }
+                await Promise.all(chunkList(fallbackSymbols, 10).map(async (chunk) => {
+                    await Promise.all(chunk.map(async (symbol) => {
+                        const stockData = await fetchStockData(symbol, "", { skipTwse: true, exchange: symbolMeta.exchange[symbol] });
+                        if (stockData && stageStockUpdate(symbol, stockData.price, stockData.changePercent, stockData.source)) {
+                            symbolMeta = recordSymbolOutcome(symbolMeta, symbol, { ok: true, exchange: stockData.exchange });
+                        }
+                    }));
                 }));
+                missing = activeSymbols.filter(sym => !updatedSymbols.has(sym));
+                if (missing.length > 0) {
+                    const startDate = getLocalYMD(new Date(Date.now() - 10 * 86400000));
+                    await Promise.all(chunkList(missing, 10).map(async (chunk) => {
+                        await Promise.all(chunk.map(async (symbol) => {
+                            try {
+                                const res = await fetch(`https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockPrice&data_id=${encodeURIComponent(symbol)}&start_date=${startDate}`);
+                                if (!res.ok) return;
+                                const latest = parseFinMindLatest(await res.json());
+                                if (latest && stageStockUpdate(symbol, latest.close, latest.close - latest.spread > 0 ? (latest.spread / (latest.close - latest.spread)) * 100 : 0, `FinMind收盤 ${latest.date}`)) {
+                                    symbolMeta = recordSymbolOutcome(symbolMeta, symbol, { ok: true });
+                                }
+                            } catch (e) {}
+                        }));
+                    }));
+                }
+                activeSymbols.filter(sym => !updatedSymbols.has(sym)).forEach(symbol => {
+                    symbolMeta = recordSymbolOutcome(symbolMeta, symbol, { ok: false });
+                });
                 try { localStorage.setItem(metaKey, JSON.stringify(symbolMeta)); } catch(e) {}
 
                 // 今日價格併入既有歷史（不回補也保留今日點）。
@@ -2170,22 +2214,23 @@
                     });
                 });
 
-                // v4.3：現價先 commit 顯示，不等歷史回補。
+                // v4.4：現價先 commit 顯示，不等歷史回補。
                 if (operations.length > 0) await commitBatchOperations(operations);
                 const failedSymbols = activeSymbols.filter(sym => !updatedSymbols.has(sym));
                 setFailedSymbols(failedSymbols);
                 if (updatedSymbols.size > 0) { try { await saveSnapshot(updatedDataMap); } catch(e) { console.error('snapshot', e); } }
                 if (updatedSymbols.size > 0) {
+                    const elapsedSec = Math.max(1, Math.round((Date.now() - updateStartedAt) / 1000));
                     setPriceUpdateMsg(failedSymbols.length
-                        ? `更新完成：${updatedSymbols.size} 檔成功，${failedSymbols.length} 檔查不到現價（${failedSymbols.join('、')}），已保留舊價或標示市價未知`
-                        : `更新完成：成功同步 ${updatedSymbols.size} 檔現價`);
+                        ? `更新完成（${elapsedSec} 秒）：${updatedSymbols.size} 檔成功，${failedSymbols.length} 檔查不到現價（${failedSymbols.join('、')}），已保留舊價或標示市價未知`
+                        : `更新完成（${elapsedSec} 秒）：成功同步 ${updatedSymbols.size} 檔現價`);
                     setLastUpdateTime(new Date());
                 } else {
                     setPriceUpdateMsg("更新失敗：所有標的都查不到現價，已保留原資料，可點右上角更新按鈕手動重試");
                 }
                 scheduleMsgClear();
 
-                // v4.3：歷史曲線手動更新才回補、一天最多一次，放背景不擋畫面。
+                // v4.4：歷史曲線手動更新才回補、一天最多一次，放背景不擋畫面。
                 const backfillKey = `familyAssetHistoryBackfillYmd:${user.uid}`;
                 let lastBackfillYmd = null;
                 try { lastBackfillYmd = localStorage.getItem(backfillKey); } catch(e) {}
